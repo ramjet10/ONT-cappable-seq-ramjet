@@ -7,6 +7,9 @@ as a single-file Python scheduler with **step-level resume**, parallel step
 execution and a **single pixi environment** (upstream needs three conda
 envs). Intended for local execution (no Slurm/cluster), one sample per run.
 
+Three helper scripts are copied verbatim from upstream (unlicensed); see
+[ATTRIBUTION.md](ATTRIBUTION.md) for attribution and copyright details.
+
 The scientific logic (peak calling, clustering, enrichment-ratio TSS calling,
 coverage-drop TTS calling, sequence extraction) follows the upstream workflow;
 the TSS/TTS annotation steps are single-pass Python rewrites of upstream's
@@ -145,9 +148,20 @@ python pipeline.py run                # everything not up-to-date
 brute-force references implementing the original awk semantics on synthetic
 data; `pixi run test` runs them.
 
-## Citation
+## Attribution & citation
+
+Three helper scripts (`scripts/peak_calling.py`, `scripts/peak_clustering.r`,
+`scripts/remove_empty_seqs.py`) are included verbatim from the upstream
+repository, which carries no license; see [ATTRIBUTION.md](ATTRIBUTION.md)
+for details and copyright notices.
 
 If you use this pipeline, cite the upstream work:
-Leenaerts et al., *ONT cappable-seq* (LoGT-KULeuven), and refer to the
-original repository for the underlying methods (termseq-style peak calling,
-cappable-seq protocol).
+
+> Putzeys L, Boon M, Lammens EM, Kuznedelov K, Severinov K, Lavigne R.
+> Development of ONT-cappable-seq to unravel the transcriptional landscape of
+> *Pseudomonas* phages. *Comput Struct Biotechnol J.* 2022;20:2624–2638.
+> doi:10.1016/j.csbj.2022.05.034
+
+and refer to the
+[original repository](https://github.com/LoGT-KULeuven/ONT-cappable-seq) for
+the underlying methods (termseq-style peak calling, cappable-seq protocol).
