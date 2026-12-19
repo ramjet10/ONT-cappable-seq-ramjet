@@ -18,6 +18,12 @@ outputs can be reused while tuning the annotation:
 
 All four tools are flag-driven; there is no config file.
 
+Pychopper primers are auto-detected by default: a sample of the enriched
+FASTQ is scanned (edlib) against every candidate in --primers-dir, the best
+set is confirmed against the reads and cross-checked against known ONT kits,
+and the decision is echoed + logged (scripts/detect_primers.py). Pass
+--primers PATH to bypass detection and use a file verbatim.
+
 Design
 ------
 * Declarative step graph: every step declares its input and output files.
@@ -397,6 +403,71 @@ def resolve_path(p: str) -> Path:
     return Path(os.path.normpath(p))
 
 
+def resolve_primers(args) -> tuple[Path, Path, dict | None]:
+    """Decide the pychopper primer set for this run.
+
+    - ``--primers PATH`` given -> use it verbatim (no detection).
+    - ``--list``               -> show the bundled default; no read scanning.
+    - otherwise                -> auto-detect: scan a sample of the enriched
+      FASTQ against every candidate in --primers-dir, pick the primer set with
+      the highest read hit rate, confirm per-primer rates, cross-check against
+      known ONT kits, echo + log the decision, and record it in
+      results/.primer_selection.json.
+
+    Returns (primers_path, primer_config_path, report_or_None).
+    """
+    primer_cfg_path = resolve_path(args.primer_config)
+    if args.primers:
+        return resolve_path(args.primers), primer_cfg_path, None
+    if args.list:
+        # listing only: show the bundled default without scanning reads
+        return REPO / "input" / "PCB114_24_primers.fas", primer_cfg_path, None
+
+    if str(REPO / "scripts") not in sys.path:
+        sys.path.insert(0, str(REPO / "scripts"))
+    import detect_primers as dp
+
+    candidates = [Path(c).resolve()
+                  for c in dp.collect_candidates([args.primers_dir])]
+    if not candidates:
+        sys.exit(f"no candidate primer FASTAs in {args.primers_dir} "
+                 f"(pass --primers to set them explicitly)")
+    report = dp.detect(resolve_path(args.enriched), candidates,
+                       args.sample_reads, args.max_edit)
+
+    text = dp.format_report(report)
+    for line in text.splitlines():
+        log(line)
+    logdir = REPO / "results" / "logs"
+    logdir.mkdir(parents=True, exist_ok=True)
+    with open(logdir / "primer_detection.log", "a") as fh:
+        fh.write(f"\n===== {datetime.now(timezone.utc).isoformat()} "
+                 f"sample={args.sample} =====\n{text}\n")
+
+    sel = REPO / "results" / ".primer_selection.json"
+    sel.parent.mkdir(parents=True, exist_ok=True)
+    sel.write_text(json.dumps({
+        "sample": args.sample,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "selected": report["selected"],
+        "selected_primers": report["selected_primers"],
+        "full_set_rate": report["full_set_rate"],
+        "per_primer_hit": report["per_primer_hit"],
+        "known_kit": (report["known_kit"] or {}).get("kit_id"),
+        "candidates": {p: r["full_set_rate"]
+                       for p, r in report["candidates"].items()},
+    }, indent=2))
+
+    kit = report.get("known_kit")
+    if kit and kit.get("orientation") and primer_cfg_path.exists():
+        given = primer_cfg_path.read_text().strip()
+        if given and given != kit["orientation"]:
+            log(f"  WARNING: --primer-config '{given}' differs from the "
+                f"orientation of matched kit '{kit['kit_id']}' "
+                f"('{kit['orientation']}')")
+    return Path(report["selected"]), primer_cfg_path, report
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
@@ -418,14 +489,24 @@ def main() -> int:
                     default=min(16, os.cpu_count() or 4),
                     help="tool-level threads (minimap2 -t, cutadapt -j, "
                          "samtools sort -@; default: min(16, cpu_count))")
-    ap.add_argument("--primers", metavar="PATH",
-                    default=str(REPO / "input" / "PCB114_24_primers.fas"),
-                    help="kit primers FASTA for pychopper (default: "
-                         "input/PCB114_24_primers.fas)")
+    ap.add_argument("--primers", metavar="PATH", default=None,
+                    help="explicit kit primers FASTA for pychopper; skips "
+                         "auto-detection (default: auto-detect from "
+                         "--primers-dir)")
+    ap.add_argument("--primers-dir", metavar="DIR",
+                    default=str(REPO / "input"),
+                    help="directory of candidate primer FASTAs scanned by "
+                         "auto-detection (default: input/)")
     ap.add_argument("--primer-config", metavar="PATH",
                     default=str(REPO / "input" / "primer_config.txt"),
                     help="pychopper primer config (default: "
                          "input/primer_config.txt)")
+    ap.add_argument("--sample-reads", type=int, default=20000,
+                    help="reads sampled from the enriched FASTQ for primer "
+                         "auto-detection (default: 20000)")
+    ap.add_argument("--max-edit", type=int, default=4,
+                    help="edlib max edit distance per primer (forward or "
+                         "reverse-complement) for auto-detection (default: 4)")
     ap.add_argument("--only", metavar="STEPS",
                     help="comma-separated step names; run exactly these "
                          "(inputs must already exist)")
@@ -450,9 +531,8 @@ def main() -> int:
         "enriched": resolve_path(args.enriched),
         "control": resolve_path(args.control),
         "threads": args.threads,
-        "primers": resolve_path(args.primers),
-        "primer_config": resolve_path(args.primer_config),
     }
+    cfg["primers"], cfg["primer_config"], _primer_report = resolve_primers(args)
 
     steps = build_steps(cfg)
 

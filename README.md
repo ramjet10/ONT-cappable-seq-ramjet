@@ -73,7 +73,35 @@ flags (`--help` on each tool for the full list).
 | `--sample`, `--id` | sample / run label embedded in output paths (`--id` defaults to `--sample`) |
 | `--fasta`, `--enriched`, `--control` | input paths (required) |
 | `--threads` | tool-level threads (minimap2 `-t`, cutadapt `-j`, samtools `-@`; default `min(16, cpu_count)`) |
-| `--primers`, `--primer-config` | pychopper kit primers (default: `input/PCB114_24_primers.fas`, `input/primer_config.txt`) |
+| `--primers` | explicit pychopper primer FASTA; **skips auto-detection** (default: auto-detect — see below) |
+| `--primers-dir` | directory of candidate primer FASTAs scanned by auto-detection (default `input/`) |
+| `--primer-config` | pychopper orientation config (default `input/primer_config.txt`) |
+| `--sample-reads`, `--max-edit` | auto-detection tuning (default 20000 reads, edlib edit distance 4) |
+
+### Primer auto-detection
+
+By default `readprepmap.py` does **not** hardcode the primers — it verifies
+them against your reads before pychopper starts (via `scripts/detect_primers.py`):
+
+1. **Scan** a sample of the enriched FASTQ (default 20 000 reads) with edlib
+   against every candidate FASTA in `--primers-dir` (forward *and*
+   reverse-complement, infix), and pick the set carried by the most reads.
+2. **Confirm** the winner's per-primer hit rates.
+3. **Cross-check** its sequences against a table of known ONT cDNA kits
+   (`KNOWN_KITS` in `scripts/detect_primers.py`); a perfect match is reported
+   as high confidence, and a mismatch between the matched kit's orientation and
+   `--primer-config` is warned about.
+
+The decision is echoed to stdout, appended to `results/logs/primer_detection.log`
+and recorded in `results/.primer_selection.json`, so every run shows *why* a
+primer set was chosen. Pass `--primers PATH` to bypass detection and use a file
+verbatim. On the R7A data this reports `full pair 80.5% [RT 86.8%, SSPII 90.7%]`
+and a perfect match to **SQK-PCB111.24 / SQK-PCB114.24**. You can also run the
+check on its own:
+
+```bash
+pixi run python scripts/detect_primers.py --fastq input/fastq_data/R7A_enrich_notrim_sup.fastq
+```
 
 `peaks.py` (stage 2) — peak-calling parameters, defaults = upstream paper:
 
@@ -146,7 +174,8 @@ only the affected chains re-run.
 
 ```
 python readprepmap.py run --sample S --fasta F --enriched E --control C
-  [--id I] [--threads N] [--primers F] [--primer-config F]
+  [--id I] [--threads N]
+  [--primers F | --primers-dir D] [--primer-config F] [--sample-reads N] [--max-edit K]
   --only STEP[,STEP...]               # run exactly these steps
   --force                             # ignore up-to-date state
   --dry-run / --list
@@ -198,7 +227,9 @@ python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
 5. **Kit primers.** `PCB114_24_primers.fas` (RT + SSPII) covers the
    SQK-PCB111.24 kit used here; no "PCB119" primer file exists. With R9.4
    error tolerance edlib still finds the (often error-rich) SSPII/RT sites,
-   so the upstream primer set works unchanged.
+   so the upstream primer set works unchanged. Rather than trust this
+   blindly, stage 1 now **auto-detects** the primer set against the reads and
+   cross-checks it against known ONT kits (see *Primer auto-detection*).
 6. **pandas pinned to `<3`.** pychopper 2.7.10 (latest release) calls
    `float(Series)` in its report code; pandas 3 turns that into a hard
    `TypeError`, so pychopper always exits 1 *after* writing all outputs.
