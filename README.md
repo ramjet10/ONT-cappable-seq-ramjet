@@ -26,6 +26,39 @@ the TSS/TTS annotation tools are single-pass Python rewrites of upstream's
 per-peak bash loops (identical semantics, orders of magnitude faster at
 bacterial depth). See *Deviations from upstream* below.
 
+## Intended input data
+
+This pipeline was built and validated for a specific library design that
+**differs from the paper's in two important ways**:
+
+| condition | this repo's design | paper's design |
+|---|---|---|
+| enriched | cappable-seq capture library, ONT direct-cDNA (SQK-PCB111.24/114.24 kit primers, auto-detected), **not** rRNA-depleted | same |
+| control | same RNA, **rRNA-depleted**, no capture | total RNA, no depletion (>97.5% of reads are rRNA/tRNA) |
+| spike-in | **none** | spike-in, used to calibrate the TSS ratio thresholds |
+
+Consequences for interpretation:
+
+- **The paper's calibrated TSS thresholds (16.7–40.9) do not transfer.**
+  With no spike-in there is no external normalization, and the rRNA-depleted
+  control carries a much higher mRNA fraction than the paper's total-RNA
+  control, so `RPM_enriched / RPM_control` ratios are systematically
+  *lower* than in the paper's design at identical positions. The repo
+  default (`--threshold 1`) is a starting point, not a calibrated cut.
+- **This is why `call_tss.py` also emits the unfiltered evidence table**
+  (see *Enrichment evidence table*): every candidate TSS gets an enrichment
+  score and an abundance grade, so you can weigh the evidence yourself
+  instead of trusting a single threshold.
+- **Residual rRNA/tRNA in the enriched library** (no depletion step)
+  slightly deflates `RPM_enriched` — a compositional bias of
+  total-mapped-reads normalization shared with the upstream method.
+
+Validation data: *Mesorhizobium japonicum* R7A (single-chromosome genome
+`NZ_CP051772.1`), 3.51M enriched reads vs 12.5M control reads; full pipeline
+~26 min on 32 cores. The pipeline is organism-agnostic, but the peak-calling
+defaults (cluster widths, min-cov gates) reflect bacterial-scale depth and
+may need retuning for eukaryotic or lower-depth data.
+
 ## Quick start
 
 ```bash
@@ -276,7 +309,9 @@ python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
 
 `tests/test_equivalence.py` checks the rewritten TSS/TTS annotation against
 brute-force references implementing the original awk semantics on synthetic
-data; `tests/test_param_hash.py` checks the resume hashes of
+data; `tests/test_tss_evidence.py` checks the all-peaks evidence table;
+`tests/test_detect_primers.py` checks primer auto-detection;
+`tests/test_param_hash.py` checks the resume hashes of
 `readprepmap.py`/`peaks.py`. `pixi run test` runs them all.
 
 ## Attribution & citation
