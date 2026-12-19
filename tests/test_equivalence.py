@@ -271,26 +271,13 @@ def test_tss_ratio_chain_end_to_end(tmp_path):
                               {p: v for p, v in zip(ctl_pos, [1, 1, 4, 5,
                                                               0.5])})
 
-    def write_csv(path, rows):
-        with open(path, "w", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow([""] + call_tss.CLUSTERED_COLS)  # row-name col
-            for i, r in enumerate(rows, start=1):
-                w.writerow([i] + [r[c] for c in call_tss.CLUSTERED_COLS])
-
     for sign in ("plus", "minus"):
-        p_enr = tmp_path / f"enr.{sign}.csv"
-        p_ctl = tmp_path / f"ctl.{sign}.csv"
-        write_csv(p_enr, enr)
-        write_csv(p_ctl, ctl)
         paths = {
-            f"clustered_enr_{sign}": p_enr,
-            f"clustered_ctl_{sign}": p_ctl,
             "tss_dir": tmp_path,
             "sample": "S", "ident": "I",
         }
-        call_tss.annotate_sign(sign, paths, threshold=1, max_error=2,
-                               legacy=False)
+        call_tss.annotate_sign(sign, enr, ctl, paths, threshold=1,
+                               max_error=2, legacy=False)
         got = [line.split(",") for line in
                (tmp_path / f"enr_ratios_S_I.{sign}.csv").read_text()
                .splitlines()]

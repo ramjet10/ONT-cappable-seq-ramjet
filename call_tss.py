@@ -23,6 +23,19 @@ Defaults match the upstream config (threshold 1, error margin 2, extraction
 40 bp upstream / 0 bp downstream); --fasta auto-discovers
 input/genome_data/<sample>.fasta, every path has an override flag.
 
+Every run also writes an all-peaks enrichment evidence table
+(tss_evidence_<sample>_<id>.csv): one row per enriched candidate TSS with
+its control match, both RPMs, the raw ratio (NA when no control peak lies
+within the error window), a pseudocount log2 ratio and an evidence label
+(enriched_only / enriched / not_enriched), plus abundance grading
+(abundance_rel = fraction of the sample's strongest peak, and its global
+competition rank) so relative expression of neighboring or distant TSSs is
+directly comparable. Nothing is filtered out, so the table doubles as the
+weight-of-evidence input for genome annotation.
+Note: the threshold-filtered outputs above are the upstream-faithful
+default; with an rRNA-depleted control and no spike-in the absolute
+threshold is not transferable from the paper -- score, don't cut.
+
 Why the rewrite: the upstream rules re-scan both clustered-peak CSVs with a
 full `awk` pass *per overlapping peak* (bash while-loop). At bacterial
 sequencing depth (thousands of peaks) that takes days; this version does the
@@ -66,10 +79,12 @@ Deliberate deviation from upstream (documented in README.md):
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
+import math
 import subprocess
 import sys
-from collections import defaultdict
+from collections import defaultdict, Counter
 from itertools import zip_longest
 from pathlib import Path
 
@@ -162,12 +177,123 @@ def awk_div(num: str, den: str) -> float:
     return n / d
 
 
-def annotate_sign(sign: str, paths: dict, threshold: float, max_error: int,
+# Columns of the all-peaks enrichment evidence table (one row per enriched
+# candidate TSS; nothing is filtered out). See README "Enrichment evidence".
+EVIDENCE_COLS = [
+    "id", "chr", "strand", "position", "start_peak", "end_peak", "span_bp",
+    "rpm_enriched", "abundance_rel", "rank", "cov_enriched", "control_match",
+    "rpm_control", "cov_control", "ratio", "log2_ratio_pc", "evidence",
+]
+
+
+def build_evidence_rows(enr: list[dict], ctl: list[dict], sign: str,
+                        error: int, pseudocount: float,
+                        max_rpm: float) -> list[list[str]]:
+    """One evidence row per enriched candidate TSS (no ratio filtering).
+
+    Each enriched peak is matched to its best control peak within +/- `error`
+    bp: closest position wins, ties broken by higher control RPM, then lower
+    control position. Unmatched peaks get control_match='none', control
+    RPM/coverage 0, ratio='NA', and a finite log2 ratio via the pseudocount
+    -- they are scored, not discarded, so the table is the weight-of-evidence
+    input for genome annotation rather than a pass/fail call.
+
+    `max_rpm` is the strongest enriched RPM across BOTH strands (the caller
+    computes it) so abundance_rel is a sample-wide relative-expression scale:
+    the strongest candidate TSS gets 1.0, every other peak its fraction.
+    The `rank` column is left empty here; assign_global_ranks() fills it once
+    all strands are concatenated.
+    """
+    # index control records per chromosome as a sorted (decision_v, rec) list
+    ctl_by_chr: dict[str, list[tuple[float, dict]]] = defaultdict(list)
+    for rec in ctl:
+        ctl_by_chr[rec["chr"]].append((float(rec["decision_v"]), rec))
+    ctl_dvs: dict[str, list[float]] = {}
+    for chr_, entries in ctl_by_chr.items():
+        entries.sort(key=lambda t: t[0])
+        ctl_dvs[chr_] = [t[0] for t in entries]
+
+    rows: list[list[str]] = []
+    for e in enr:
+        chr_e = e["chr"]
+        pos_e = float(e["decision_v"])
+        rpm_e = float(e["RPM"])
+        cov_e = float(e["full_cov_clust"])
+
+        # window [pos_e - error, pos_e + error] via binary search
+        entries = ctl_by_chr.get(chr_e, [])
+        dvs = ctl_dvs.get(chr_e, [])
+        lo = bisect.bisect_left(dvs, pos_e - error)
+        hi = bisect.bisect_right(dvs, pos_e + error)
+
+        best = None  # (distance, -rpm_c, dv_c, rec)
+        for idx in range(lo, hi):
+            dv_c, c = entries[idx]
+            rpm_c = float(c["RPM"])
+            d = abs(dv_c - pos_e)
+            key = (d, -rpm_c, dv_c)
+            if best is None or key < best[0]:
+                best = (key, dv_c, rpm_c, c)
+
+        if best is None:
+            match, rpm_c, cov_c, ratio = "none", 0.0, 0.0, None
+            ratio_s = "NA"
+            evidence = "enriched_only"
+        else:
+            _, dv_c, rpm_c, c = best
+            cov_c = float(c["full_cov_clust"])
+            d = abs(dv_c - pos_e)
+            match = "exact" if d == 0 else f"\u00b1{d:g}bp"
+            # control RPM is > 0 for any called peak (min-cov gate); guard
+            # defensively so a 0 denominator can never crash the table.
+            ratio = awk_div(e["RPM"], c["RPM"])
+            ratio_s = ("NA" if math.isnan(ratio)
+                       else ("inf" if math.isinf(ratio) else f"{ratio:.6g}"))
+            if math.isnan(ratio):
+                evidence = "enriched_only"
+            else:
+                evidence = "enriched" if ratio > 1.0 else "not_enriched"
+
+        log2r = math.log2((rpm_e + pseudocount) / (rpm_c + pseudocount))
+        pos_s = e["decision_v"]
+        span = int(float(e["end_peak"])) - int(float(e["start_peak"])) + 1
+
+        rows.append([
+            f"TSS_{sign}_{chr_e}_{pos_s}",
+            chr_e, sign, pos_s,
+            e["start_peak"], e["end_peak"], str(span),
+            f"{rpm_e:.6g}", f"{rpm_e / max_rpm:.6g}", "",  # rank: see below
+            f"{cov_e:.6g}",
+            match, f"{rpm_c:.6g}", f"{cov_c:.6g}",
+            ratio_s, f"{log2r:.6g}", evidence,
+        ])
+    return rows
+
+
+def assign_global_ranks(rows: list[list[str]]) -> None:
+    """Fill the 'rank' column in place: competition rank by rpm_enriched.
+
+    Rank 1 = strongest enriched peak in the sample (both strands pooled);
+    peaks with identical RPM share a rank and the next distinct value is
+    skipped (1224-style). Ranks are parsed from the formatted rpm_enriched
+    strings, so peaks whose RPMs differ only beyond 6 significant digits
+    tie -- immaterial for integer-coverage peaks.
+    """
+    rpm_i = EVIDENCE_COLS.index("rpm_enriched")
+    rank_i = EVIDENCE_COLS.index("rank")
+    rpms = [float(r[rpm_i]) for r in rows]
+    order = sorted(range(len(rows)), key=lambda i: -rpms[i])
+    current, prev = 0, None
+    for pos, i in enumerate(order, 1):
+        if prev is None or rpms[i] != prev:
+            current, prev = pos, rpms[i]
+        rows[i][rank_i] = str(current)
+
+
+def annotate_sign(sign: str, enr: list[dict], ctl: list[dict], paths: dict,
+                  threshold: float, max_error: int,
                   legacy: bool) -> list[dict]:
     """Run the full per-sign TSS annotation chain; returns ratio rows."""
-    enr = read_clustered(paths["clustered_enr_" + sign])
-    ctl = read_clustered(paths["clustered_ctl_" + sign])
-
     pairs = build_overlap_pairs(enr, ctl, max_error, legacy)
 
     enr_by_key: dict[tuple, list[dict]] = defaultdict(list)
@@ -305,7 +431,15 @@ def main() -> int:
     ap.add_argument("--legacy-overlap", action="store_true",
                     help="reproduce the upstream grep -Fxv bug (all control "
                          "peaks enter the error-margin search)")
+    ap.add_argument("--pseudocount", type=float, default=1.0,
+                    help="pseudocount added to both RPM values before the "
+                          "log2 enrichment ratio in the evidence table "
+                          "(default: 1.0)")
     args = ap.parse_args()
+
+    if args.pseudocount <= 0:
+        sys.exit("ERROR: --pseudocount must be > 0 (log2 ratio is "
+                 "undefined otherwise)")
 
     sample = args.sample
     ident = args.id or sample
@@ -327,7 +461,7 @@ def main() -> int:
         "tss_dir": outdir,
         "fasta": fasta,
     }
-    # key abbreviations must match annotate_sign(): enr / ctl
+    # path keys use the enr/ctl abbreviations (reused when loading below)
     overrides = {"enriched": {"plus": args.enr_plus, "minus": args.enr_minus},
                  "control": {"plus": args.ctl_plus, "minus": args.ctl_minus}}
     for cond in ("enriched", "control"):
@@ -341,10 +475,44 @@ def main() -> int:
                          f"clustered peak CSVs)")
             paths[f"clustered_{abbrev}_{sign}"] = p
 
+    # load all four clustered CSVs once; reused by annotate_sign and the
+    # all-peaks evidence table below
+    clustered: dict[tuple[str, str], list[dict]] = {}
+    for cond, abbrev in (("enriched", "enr"), ("control", "ctl")):
+        for sign in ("plus", "minus"):
+            clustered[(cond, sign)] = read_clustered(
+                paths[f"clustered_{abbrev}_{sign}"])
+
     all_rows: dict[str, list] = {}
     for sign in ("plus", "minus"):
-        all_rows[sign] = annotate_sign(sign, paths, args.threshold,
-                                       args.error, args.legacy_overlap)
+        all_rows[sign] = annotate_sign(sign, clustered[("enriched", sign)],
+                                       clustered[("control", sign)], paths,
+                                       args.threshold, args.error,
+                                       args.legacy_overlap)
+
+    # all-peaks enrichment evidence table: one row per enriched candidate TSS,
+    # scored (not filtered) -- the weight-of-evidence input for annotation
+    max_rpm = max(float(e["RPM"])
+                  for sign in ("plus", "minus")
+                  for e in clustered[("enriched", sign)])
+    ev_rows: list[list[str]] = []
+    for sign in ("plus", "minus"):
+        ev_rows += build_evidence_rows(clustered[("enriched", sign)],
+                                       clustered[("control", sign)], sign,
+                                       args.error, args.pseudocount,
+                                       max_rpm)
+    assign_global_ranks(ev_rows)
+    ev_rows.sort(key=lambda r: (r[1], r[2], int(float(r[3])), r[0]))
+    ev_csv = outdir / f"tss_evidence_{sample}_{ident}.csv"
+    with open(ev_csv, "w", newline="") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(EVIDENCE_COLS)
+        w.writerows(ev_rows)
+    counts = Counter(r[-1] for r in ev_rows)
+    print(f"[tss] evidence: {len(ev_rows)} candidate TSSs "
+          f"({counts.get('enriched_only', 0)} enriched_only, "
+          f"{counts.get('enriched', 0)} enriched, "
+          f"{counts.get('not_enriched', 0)} not_enriched) -> {ev_csv.name}")
 
     # BED files + combination + sequence extraction, once per condition
     for side in ("enriched", "control"):

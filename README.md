@@ -129,7 +129,8 @@ re-processing anything upstream.
    `scripts/cluster_peaks.py`. (The control 3-end chain is skipped: upstream's
    TTS annotation consumes enriched 3-end peaks only.)
 3. **`call_tss.py`**: enriched/control 5′-peak overlap matching + RPM-ratio
-   filtering + boundary BEDs + FASTA.
+   filtering + boundary BEDs + FASTA, plus an all-peaks enrichment evidence
+   table (see *Enrichment evidence table*).
 4. **`call_tts.py`**: per-peak upstream/downstream coverage ratios + drop
    filtering + BEDs + FASTA.
 
@@ -170,6 +171,40 @@ threshold 0.20, windows 30/30). Re-calling peaks with different clustering
 parameters is just flags on `peaks.py` (e.g. `--cluster-width-tss 20`) —
 only the affected chains re-run.
 
+## Enrichment evidence table
+
+Every `call_tss.py` run also writes `tss_evidence_<sample>_<id>.csv`
+(position-sorted, one row per enriched candidate TSS — **nothing is
+filtered out**) so the weight of evidence is available for downstream
+annotation instead of being hidden behind a threshold:
+
+| column | meaning |
+|---|---|
+| `id` | stable peak ID `TSS_<strand>_<chr>_<position>` — join key for annotation |
+| `chr`, `strand`, `position` | TSS position (`decision_v`) and strand |
+| `start_peak`, `end_peak`, `span_bp` | peak geometry from the clustered CSV |
+| `rpm_enriched` | enriched-library RPM (depth-normalized coverage) |
+| `abundance_rel` | `rpm_enriched / max(rpm_enriched)` over the whole sample — the strongest candidate TSS gets 1.0; compare any two rows to read their relative expression (e.g. neighboring TSSs of different genes, or a strong TSS vs its weak neighbor) |
+| `rank` | global competition rank by `rpm_enriched` (1 = strongest; equal peaks share a rank) |
+| `cov_enriched` | raw reads in the enriched cluster |
+| `control_match` | `none` / `exact` / `±1bp` / `±2bp` — best control peak within `--error` |
+| `rpm_control`, `cov_control` | control values (0 when `control_match` is `none`) |
+| `ratio` | `RPM_enriched / RPM_control` (`NA` when no control peak) |
+| `log2_ratio_pc` | `log2((rpm_e + pc) / (rpm_c + pc))`, pc = `--pseudocount` (default 1) — finite even for enriched-only peaks |
+| `evidence` | `enriched_only` (no control peak) / `enriched` (ratio > 1) / `not_enriched` (ratio ≤ 1) |
+
+Best-control-peak selection: closest position wins; ties broken by higher
+control RPM, then lower position. The table is purely additive — the
+threshold-filtered `enr_ratios_*.csv`, BED and FASTA outputs are unchanged.
+Note that with an rRNA-depleted control and no spike-in, the paper's
+spike-in-calibrated thresholds (16.7–40.9) do not transfer (the depleted
+control carries more mRNA, so RPM ratios are systematically lower than in
+the paper's design) — which is exactly why this table scores every
+candidate instead of cutting at one. For annotating genomes with
+full-length transcripts, join on `id` and rank by `ratio`,
+`log2_ratio_pc`, `abundance_rel` or `cov_enriched` as suits your evidence
+model.
+
 ## CLI
 
 ```
@@ -193,7 +228,7 @@ python peaks.py --sample S [--id I]
 python call_tss.py --sample S [--id I] [--fasta F] [--results DIR]
   [--peaks-dir DIR] [--outdir DIR] [--enr-plus/--enr-minus/--ctl-plus/--ctl-minus F]
   [--threshold 1.0] [--error 2] [--upstream 40] [--downstream 0]
-  [--legacy-overlap]
+  [--legacy-overlap] [--pseudocount 1.0]
 
 python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
   [--peaks-dir DIR] [--bam F] [--outdir DIR]
