@@ -17,7 +17,7 @@ iterated as often as wanted without re-processing anything upstream:
   python call_tts.py --sample R7A --id R7A
   python call_tts.py --sample R7A --threshold 0.3 --upstream 30 --downstream 30
 
-Defaults match config.yaml (drop threshold 0.20, extraction 30 bp
+Defaults match the upstream config (drop threshold 0.20, extraction 30 bp
 upstream / 30 bp downstream); --fasta auto-discovers
 input/genome_data/<sample>.fasta, every path has an override flag.
 
@@ -253,14 +253,14 @@ def main() -> int:
                          "TTS_<sample>_<id>)")
     ap.add_argument("--threshold", type=float, default=0.20,
                     help="keep peaks with coverage drop >= threshold "
-                         "(default: 0.20, config.yaml 'TTS threshold')")
+                         "(default: 0.20, upstream 'TTS threshold')")
     ap.add_argument("--upstream", type=int, default=30,
                     help="BED window upstream of the TTS, bp "
-                         "(default: 30, config.yaml 'TTS sequence "
+                         "(default: 30, upstream 'TTS sequence "
                          "extraction.upstream')")
     ap.add_argument("--downstream", type=int, default=30,
                     help="BED window downstream of the TTS, bp "
-                         "(default: 30, config.yaml 'TTS sequence "
+                         "(default: 30, upstream 'TTS sequence "
                          "extraction.downstream')")
     args = ap.parse_args()
 

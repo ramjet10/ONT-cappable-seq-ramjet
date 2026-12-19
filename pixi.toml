@@ -25,20 +25,18 @@ biopython = ">=1.83"
 pandas = ">=2.2,<3"
 scipy = ">=1.11"
 numpy = ">=1.26"
-pyyaml = ">=6.0"
 
 # dev/test tooling (small pure-python packages)
 pytest = ">=8.0"
 
 [tasks]
-# Stage 1: read preparation + mapping (edit config.yaml first)
-run = "python readprepmap.py run"
-list = "python readprepmap.py --list"
-dry-run = "python readprepmap.py --dry-run"
-# Stage 2: peak calling (params from config.yaml)
-peaks = "python peaks.py"
-# Stages 3-4 are flag-driven, no pixi task needed:
-#   pixi run python call_tss.py --sample R7A --threshold 2
-#   pixi run python call_tts.py --sample R7A --threshold 0.3
+# All four tools are flag-driven (no config file); run them explicitly, e.g.:
+#   pixi run python readprepmap.py run --sample R7A \
+#       --fasta input/genome_data/R7A.fasta \
+#       --enriched input/fastq_data/R7A_enrich_notrim_sup.fastq \
+#       --control input/fastq_data/R7A_control_notrim_sup.fastq
+#   pixi run python peaks.py --sample R7A
+#   pixi run python call_tss.py --sample R7A --id R7A
+#   pixi run python call_tts.py --sample R7A --id R7A
 test = "pytest tests/ -v"
-install-check = "python -c \"import pandas, scipy, numpy, Bio, yaml; print('python deps OK')\""
+install-check = "python -c \"import pandas, scipy, numpy, Bio; print('python deps OK')\""

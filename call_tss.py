@@ -19,7 +19,7 @@ iterated as often as wanted without re-processing anything upstream:
   python call_tss.py --sample R7A --threshold 2 --error 3 --upstream 40
   python call_tss.py --sample R7A --outdir /tmp/tss_test --threshold 1.5
 
-Defaults match config.yaml (threshold 1, error margin 2, extraction
+Defaults match the upstream config (threshold 1, error margin 2, extraction
 40 bp upstream / 0 bp downstream); --fasta auto-discovers
 input/genome_data/<sample>.fasta, every path has an override flag.
 
@@ -290,17 +290,17 @@ def main() -> int:
                     help="override control minus-strand clustered CSV")
     ap.add_argument("--threshold", type=float, default=1.0,
                     help="keep peaks with enrichment ratio > threshold "
-                         "(default: 1.0, config.yaml 'TSS Threshold')")
+                         "(default: 1.0, upstream 'TSS Threshold')")
     ap.add_argument("--error", type=int, default=2,
                     help="peak alignment error margin in bp "
-                         "(default: 2, config.yaml 'peak alignment error')")
+                         "(default: 2, upstream 'peak alignment error')")
     ap.add_argument("--upstream", type=int, default=40,
                     help="BED window upstream of the TSS, bp "
-                         "(default: 40, config.yaml 'TSS sequence "
+                         "(default: 40, upstream 'TSS sequence "
                          "extraction.upstream')")
     ap.add_argument("--downstream", type=int, default=0,
                     help="BED window downstream of the TSS, bp "
-                         "(default: 0, config.yaml 'TSS sequence "
+                         "(default: 0, upstream 'TSS sequence "
                          "extraction.downstream')")
     ap.add_argument("--legacy-overlap", action="store_true",
                     help="reproduce the upstream grep -Fxv bug (all control "

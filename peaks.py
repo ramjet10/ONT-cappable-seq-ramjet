@@ -4,8 +4,9 @@ ONT cappable-seq: peak calling (stage 2 of 4) -- standalone.
 
 Turns the sorted BAMs produced by readprepmap.py into the clustered
 TSS/TTS peak CSVs consumed by call_tss.py / call_tts.py. Peak-calling
-parameters (cluster width, minimum coverage, paths, threads) come from
-config.yaml, so re-running with different values is just an edit + re-run.
+parameters (cluster width, minimum coverage) are CLI flags with defaults
+matching the upstream paper (width 15/30, min coverage 25/25/2/5), so
+re-tuning is just a flag + re-run.
 
 Per (end, condition, strand) chain the work is:
 
@@ -21,16 +22,17 @@ control BAM -- hence 6 chains, not 8.
 
 Chains run in parallel (--jobs) and are resume-safe: a chain is skipped iff
 its state file in results/.peaks_state/ records success with an unchanged
-command (config + helper-script contents are part of the hash) and its
+command (parameters + helper-script contents are part of the hash) and its
 clustered CSV is newer than the BAM. Use --force to re-call everything.
 
 Usage
 -----
-  python peaks.py                  # call all 6 chains that are not up-to-date
-  python peaks.py --dry-run        # show what would run
-  python peaks.py --list           # list chains, inputs and outputs
-  python peaks.py --only peaks_5end_enriched_plus
-  python peaks.py --force          # ignore up-to-date state
+  python peaks.py --sample R7A               # all 6 chains not up-to-date
+  python peaks.py --sample R7A --cluster-width-tss 20   # re-tune + re-run
+  python peaks.py --sample R7A --dry-run     # show what would run
+  python peaks.py --sample R7A --list        # list chains, inputs, outputs
+  python peaks.py --sample R7A --only peaks_5end_enriched_plus
+  python peaks.py --sample R7A --force       # ignore up-to-date state
 """
 
 from __future__ import annotations
@@ -42,7 +44,7 @@ import time
 from pathlib import Path
 
 import readprepmap as rm
-from readprepmap import Step, load_config, log
+from readprepmap import Step, log
 
 
 # ---------------------------------------------------------------------------
@@ -50,10 +52,11 @@ from readprepmap import Step, load_config, log
 # ---------------------------------------------------------------------------
 
 def build_chains(cfg: dict) -> list[Step]:
-    sample = cfg["Sample name"]
-    ident = cfg["ID"]
-    fasta = rm.REPO / cfg["fasta file"]
-    threads = int(cfg["threads"])
+    """Build the six peak-calling chains from cfg (built by main() from CLI
+    flags): sample, id, cluster_width {"TSS", "TTS"} and minimum_coverage
+    {condition: {"TSS", "TTS"}}."""
+    sample = cfg["sample"]
+    ident = cfg["id"]
     scripts = rm.REPO / "scripts"
     res = rm.REPO / "results"
     bam_dir = res / "alignments" / f"BAM_files_{sample}"
@@ -63,12 +66,12 @@ def build_chains(cfg: dict) -> list[Step]:
     steps: list[Step] = []
     for end in (5, 3):
         txs = "TSS" if end == 5 else "TTS"
-        cluster_width = cfg["cluster width"][txs]
+        cluster_width = cfg["cluster_width"][txs]
         conds = ("enriched", "control") if end == 5 else ("enriched",)
         for cond in conds:
             bam = bam_dir / f"{sample}_{cond}_{ident}.sorted.bam"
             for sign, sym in (("plus", "+"), ("minus", "-")):
-                min_cov = cfg["minimum coverage"][cond][txs]
+                min_cov = cfg["minimum_coverage"][cond][txs]
                 clustered = (
                     peaks_dir /
                     f"{sample}_{cond}_{ident}.{end}end.{sign}"
@@ -119,8 +122,23 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", default=str(rm.REPO / "config.yaml"),
-                    help="config.yaml (default: repo config.yaml)")
+    ap.add_argument("--sample", required=True,
+                    help="sample name (BAMs and outputs are keyed on it)")
+    ap.add_argument("--id", default=None, metavar="LABEL",
+                    help="run/replicate label (default: --sample)")
+    ap.add_argument("--cluster-width-tss", type=int, default=15,
+                    help="5' end peak cluster width (default: 15)")
+    ap.add_argument("--cluster-width-tts", type=int, default=30,
+                    help="3' end peak cluster width (default: 30)")
+    ap.add_argument("--min-cov-enriched-tss", type=int, default=25,
+                    help="min coverage, enriched 5' peaks (default: 25)")
+    ap.add_argument("--min-cov-enriched-tts", type=int, default=25,
+                    help="min coverage, enriched 3' peaks (default: 25)")
+    ap.add_argument("--min-cov-control-tss", type=int, default=2,
+                    help="min coverage, control 5' peaks (default: 2)")
+    ap.add_argument("--min-cov-control-tts", type=int, default=5,
+                    help="min coverage, control 3' peaks (default: 5; no "
+                         "control 3' chains are called)")
     ap.add_argument("--force", action="store_true",
                     help="re-run chains even if up-to-date")
     ap.add_argument("--dry-run", action="store_true",
@@ -130,8 +148,6 @@ def main() -> int:
     ap.add_argument("--only", metavar="CHAINS",
                     help="comma-separated chain names; run exactly these "
                          "(BAMs must already exist)")
-    ap.add_argument("--threads", type=int, default=None,
-                    help="override 'threads' from config.yaml")
     ap.add_argument("--jobs", type=int, default=6,
                     help="parallel chains (default: 6)")
     ap.add_argument("--retries", type=int, default=1,
@@ -140,13 +156,18 @@ def main() -> int:
                     help="keep intermediate files on success")
     args = ap.parse_args()
 
-    config_path = Path(args.config)
-    cfg = load_config(config_path)
-    for key in ("cluster width", "minimum coverage"):
-        if key not in cfg:
-            sys.exit(f"{config_path} is missing key: {key}")
-    if args.threads is not None:
-        cfg["threads"] = args.threads
+    cfg = {
+        "sample": args.sample,
+        "id": args.id if args.id is not None else args.sample,
+        "cluster_width": {"TSS": args.cluster_width_tss,
+                          "TTS": args.cluster_width_tts},
+        "minimum_coverage": {
+            "enriched": {"TSS": args.min_cov_enriched_tss,
+                         "TTS": args.min_cov_enriched_tts},
+            "control": {"TSS": args.min_cov_control_tss,
+                        "TTS": args.min_cov_control_tts},
+        },
+    }
 
     chains = [PeaksStep(**s.__dict__) for s in build_chains(cfg)]
 
@@ -191,13 +212,13 @@ def main() -> int:
     n_fail = 0
     for layer in layers:
         if len(layer) == 1:
-            if not rm.run_step(layer[0], cfg, args.retries,
+            if not rm.run_step(layer[0], args.retries,
                                args.keep_scratch, args.force):
                 n_fail += 1
         else:
             with concurrent.futures.ThreadPoolExecutor(
                     max_workers=min(args.jobs, len(layer))) as ex:
-                futs = {ex.submit(rm.run_step, st, cfg, args.retries,
+                futs = {ex.submit(rm.run_step, st, args.retries,
                                   args.keep_scratch, args.force): st
                         for st in layer}
                 for fut in concurrent.futures.as_completed(futs):

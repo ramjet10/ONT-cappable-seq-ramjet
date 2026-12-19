@@ -12,8 +12,8 @@ expensive upstream ones:
 
 | tool | stage | inputs | parameters |
 |---|---|---|---|
-| `readprepmap.py` | 1. read prep + mapping | FASTQs + genome | `config.yaml` |
-| `peaks.py` | 2. peak calling | sorted BAMs | `config.yaml` |
+| `readprepmap.py` | 1. read prep + mapping | FASTQs + genome | CLI flags |
+| `peaks.py` | 2. peak calling | sorted BAMs | CLI flags |
 | `call_tss.py` | 3. TSS calling | 5′ peak CSVs | CLI flags |
 | `call_tts.py` | 4. TTS calling | 3′ peak CSVs + BAM | CLI flags |
 
@@ -30,11 +30,13 @@ bacterial depth). See *Deviations from upstream* below.
 
 ```bash
 pixi install                      # one-time; builds the unified env
-# edit config.yaml: sample name, fasta/reads paths, threads
-pixi run run                                            # stage 1: reads -> BAMs
-pixi run peaks                                         # stage 2: BAMs -> peak CSVs
-pixi run python call_tss.py --sample R7A --id R7A      # stage 3: TSS
-pixi run python call_tts.py --sample R7A --id R7A      # stage 4: TTS
+pixi run python readprepmap.py run --sample R7A \
+    --fasta input/genome_data/R7A.fasta \
+    --enriched input/fastq_data/R7A_enrich_notrim_sup.fastq \
+    --control input/fastq_data/R7A_control_notrim_sup.fastq   # stage 1
+pixi run python peaks.py --sample R7A                         # stage 2
+pixi run python call_tss.py --sample R7A --id R7A             # stage 3: TSS
+pixi run python call_tts.py --sample R7A --id R7A             # stage 4: TTS
 ```
 
 Input data layout (large files are gitignored):
@@ -59,20 +61,31 @@ from Bio import SeqIO
 SeqIO.write(next(SeqIO.parse("R7A.gbk", "genbank")), "R7A.fasta", "fasta")
 ```
 
-## Configuration (`config.yaml`)
+## Inputs & parameters (CLI flags)
 
-Used by stages 1–2 only (`readprepmap.py`, `peaks.py`):
+There is no config file — every tool takes its inputs and parameters as
+flags (`--help` on each tool for the full list).
 
-| key | meaning |
+`readprepmap.py` (stage 1):
+
+| flag | meaning |
 |---|---|
-| `Sample name`, `ID` | sample / run label embedded in output paths |
-| `fasta file`, `enriched fastq`, `control fastq` | input paths (repo-relative) |
-| `threads` | tool-level threads (minimap2 `-t`, cutadapt `-j`, samtools `-@`) |
-| `cluster width`, `minimum coverage` | peak clustering params per boundary type |
+| `--sample`, `--id` | sample / run label embedded in output paths (`--id` defaults to `--sample`) |
+| `--fasta`, `--enriched`, `--control` | input paths (required) |
+| `--threads` | tool-level threads (minimap2 `-t`, cutadapt `-j`, samtools `-@`; default `min(16, cpu_count)`) |
+| `--primers`, `--primer-config` | pychopper kit primers (default: `input/PCB114_24_primers.fas`, `input/primer_config.txt`) |
 
-TSS/TTS tuning is **not** in `config.yaml` — it lives in the CLI flags of
-`call_tss.py` / `call_tts.py` (see *Re-tuning* below), so annotation can be
-iterated freely without touching the config.
+`peaks.py` (stage 2) — peak-calling parameters, defaults = upstream paper:
+
+| flag | default |
+|---|---|
+| `--cluster-width-tss` / `--cluster-width-tts` | 15 / 30 |
+| `--min-cov-enriched-tss` / `--min-cov-enriched-tts` | 25 / 25 |
+| `--min-cov-control-tss` / `--min-cov-control-tts` | 2 / 5 |
+
+TSS/TTS tuning lives in the CLI flags of `call_tss.py` / `call_tts.py`
+(see *Re-tuning* below), so annotation can be iterated freely without
+re-processing anything upstream.
 
 ## Workflow
 
@@ -124,26 +137,29 @@ pixi run python call_tts.py --sample R7A --upstream 50 --downstream 50
 
 Outputs go to the standard `results/transcript_boundaries/...` directory by
 default; pass `--outdir /some/where` to keep experiments separate. Defaults
-match the previous `config.yaml` values (TSS: threshold 1, error 2, windows
-40/0; TTS: threshold 0.20, windows 30/30). Re-calling peaks with different
-clustering parameters is just an edit of `cluster width` / `minimum coverage`
-in `config.yaml` + `pixi run peaks` — only the affected chains re-run.
+match the upstream paper (TSS: threshold 1, error 2, windows 40/0; TTS:
+threshold 0.20, windows 30/30). Re-calling peaks with different clustering
+parameters is just flags on `peaks.py` (e.g. `--cluster-width-tss 20`) —
+only the affected chains re-run.
 
 ## CLI
 
 ```
-python readprepmap.py run             # everything not up-to-date
+python readprepmap.py run --sample S --fasta F --enriched E --control C
+  [--id I] [--threads N] [--primers F] [--primer-config F]
   --only STEP[,STEP...]               # run exactly these steps
   --force                             # ignore up-to-date state
   --dry-run / --list
   --jobs N                            # parallel steps (default 6)
-  --threads N                         # override config 'threads'
   --retries N                         # default 1
   --keep-scratch                      # keep intermediates of successful steps
 
-python peaks.py                       # call all 6 chains not up-to-date
+python peaks.py --sample S [--id I]
+  [--cluster-width-tss 15] [--cluster-width-tts 30]
+  [--min-cov-enriched-tss 25] [--min-cov-enriched-tts 25]
+  [--min-cov-control-tss 2] [--min-cov-control-tts 5]
   --only CHAIN[,CHAIN...] / --force / --dry-run / --list
-  --jobs N / --threads N / --retries N / --keep-scratch
+  --jobs N / --retries N / --keep-scratch
 
 python call_tss.py --sample S [--id I] [--fasta F] [--results DIR]
   [--peaks-dir DIR] [--outdir DIR] [--enr-plus/--enr-minus/--ctl-plus/--ctl-minus F]
@@ -175,10 +191,10 @@ python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
    `tests/`).
 4. **Robustness fixes.** `mkdir -p` everywhere upstream used bare `mkdir`
    (fails when the dir exists); `python` invoked explicitly instead
-   of `chmod +x ./script`; minimap2 threads from config instead of hardcoded
-   `-t 8`; cutadapt `-j {threads}` instead of `-j 0` (resource cap on shared
-   machines); SAM never written to disk (piped through samclip → BAM → sort);
-   unused deps (idr, deeptools) dropped.
+   of `chmod +x ./script`; minimap2 threads from a CLI flag instead of
+   hardcoded `-t 8`; cutadapt `-j {threads}` instead of `-j 0` (resource
+   cap on shared machines); SAM never written to disk (piped through
+   samclip → BAM → sort); unused deps (idr, deeptools) dropped.
 5. **Kit primers.** `PCB114_24_primers.fas` (RT + SSPII) covers the
    SQK-PCB111.24 kit used here; no "PCB119" primer file exists. With R9.4
    error tolerance edlib still finds the (often error-rich) SSPII/RT sites,

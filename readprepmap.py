@@ -12,9 +12,11 @@ ONLY. Peak calling and TSS/TTS annotation are separate tools, so mapping
 outputs can be reused while tuning the annotation:
 
   readprepmap.py  reads -> full-length/trimmed FASTQs -> sorted BAMs
-  peaks.py        BAMs -> clustered TSS/TTS peak CSVs (config.yaml params)
-  call_tss.py     TSS calling, CLI flags (no config file)
-  call_tts.py     TTS calling, CLI flags (no config file)
+  peaks.py        BAMs -> clustered TSS/TTS peak CSVs (CLI flags)
+  call_tss.py     TSS calling, CLI flags
+  call_tts.py     TTS calling, CLI flags
+
+All four tools are flag-driven; there is no config file.
 
 Design
 ------
@@ -23,26 +25,31 @@ Design
 * Resume: a step is skipped ("up-to-date") iff
     1. its state file (results/.pipeline_state/<step>.json) records a
        successful run,
-    2. the recorded command hash matches the current command (config,
-       threads, and helper-script contents are part of the hash),
+    2. the recorded command hash matches the current command (command line,
+       input/output paths and helper-script contents are part of the hash),
     3. every declared output exists, and
     4. the oldest output is not older than the newest input.
   Interrupted/killed runs leave no state file, so partial outputs are
   always regenerated. Failed steps have their (partial) outputs deleted.
 * Parallelism: independent steps run concurrently in a thread pool
   (ThreadPoolExecutor); each step additionally uses tool-level threads
-  (minimap2 -t, cutadapt -j, samtools sort -@) via config `threads`.
+  (minimap2 -t, cutadapt -j, samtools sort -@) via --threads.
 * Intermediate files of multi-command steps live in results/scratch/<step>/
   and are removed on success (kept on failure for debugging; --keep-scratch
   keeps them on success too).
 
 Usage
 -----
-  python readprepmap.py run                 # everything that is not up-to-date
-  python readprepmap.py run --only map_enriched
-  python readprepmap.py run --force         # ignore up-to-date state
-  python readprepmap.py --dry-run           # show what would run
-  python readprepmap.py --list              # list steps, deps, outputs
+  # inputs: reference FASTA + enriched/control FASTQs; --id defaults to
+  # --sample (run/replicate label embedded in every output filename)
+  python readprepmap.py run --sample R7A \
+      --fasta input/genome_data/R7A.fasta \
+      --enriched input/fastq_data/R7A_enrich_notrim_sup.fastq \
+      --control input/fastq_data/R7A_control_notrim_sup.fastq
+  python readprepmap.py run --sample R7A ... --only map_enriched
+  python readprepmap.py run --sample R7A ... --force   # ignore up-to-date state
+  python readprepmap.py --list --sample R7A ...        # steps, deps, outputs
+  python readprepmap.py --dry-run --sample R7A ...    # what would run
 """
 
 from __future__ import annotations
@@ -60,8 +67,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-import yaml
-
 REPO = Path(__file__).resolve().parent
 
 PRINT_LOCK = threading.Lock()
@@ -70,26 +75,6 @@ PRINT_LOCK = threading.Lock()
 def log(msg: str) -> None:
     with PRINT_LOCK:
         print(msg, flush=True)
-
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-
-def load_config(path: Path) -> dict:
-    with open(path) as fh:
-        cfg = yaml.safe_load(fh)
-    # Read-prep/mapping keys only. Peak-calling parameters (cluster width,
-    # minimum coverage) are validated by peaks.py; the TSS/TTS tunables are
-    # CLI flags of call_tss.py / call_tts.py (no config file).
-    required = [
-        "Sample name", "fasta file", "enriched fastq", "control fastq", "ID",
-    ]
-    missing = [k for k in required if k not in cfg]
-    if missing:
-        sys.exit(f"config.yaml is missing keys: {', '.join(missing)}")
-    cfg.setdefault("threads", min(8, os.cpu_count() or 4))
-    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -137,17 +122,20 @@ class Step:
 # Step construction
 # ---------------------------------------------------------------------------
 
-def build_steps(cfg: dict, config_path: Path) -> list[Step]:
-    sample = cfg["Sample name"]
-    ident = cfg["ID"]
-    fasta = REPO / cfg["fasta file"]
-    enr_fq = REPO / cfg["enriched fastq"]
-    ctl_fq = REPO / cfg["control fastq"]
+def build_steps(cfg: dict) -> list[Step]:
+    """Build the read-prep/mapping step graph from cfg (built by main() from
+    CLI flags): sample, id, fasta/enriched/control (Path), threads, primers,
+    primer_config (Path)."""
+    sample = cfg["sample"]
+    ident = cfg["id"]
+    fasta = cfg["fasta"]
+    enr_fq = cfg["enriched"]
+    ctl_fq = cfg["control"]
     threads = int(cfg["threads"])
+    primers = cfg["primers"]
+    primer_cfg = cfg["primer_config"]
     fai = Path(str(fasta) + ".fai")
 
-    primers = REPO / "input" / "PCB114_24_primers.fas"
-    primer_cfg = REPO / "input" / "primer_config.txt"
     scripts = REPO / "scripts"
     cutadapt_adapter = "CTTGCGGGCGGCGGACTCTCCTCTGAAGATAGAGCGACAGGCAAG"
     sspi_g = "TTTCTGTTGGTGCTGATATTGCTTTVVVVTTVVVVTTVVVVTTVVVVTTTGGG"
@@ -304,7 +292,7 @@ def up_to_date(step: Step, force: bool) -> tuple[bool, str]:
     if meta.get("status") != "ok":
         return False, f"last run {meta.get('status')}"
     if meta.get("command_hash") != step.command_hash():
-        return False, "command/config changed"
+        return False, "command/parameters changed"
     outs = [Path(p) for p in meta.get("outputs", [])]
     if sorted(map(str, outs)) != sorted(map(str, step.outputs)):
         return False, "output list changed"
@@ -320,7 +308,7 @@ def up_to_date(step: Step, force: bool) -> tuple[bool, str]:
     return True, "up-to-date"
 
 
-def run_step(step: Step, cfg: dict, retries: int, keep_scratch: bool,
+def run_step(step: Step, retries: int, keep_scratch: bool,
              force: bool = False) -> bool:
     ok, why = up_to_date(step, force=force)
     if ok:
@@ -401,14 +389,43 @@ def write_state(step: Step, status: str, duration: float) -> None:
 # CLI
 # ---------------------------------------------------------------------------
 
+def resolve_path(p: str) -> Path:
+    """Expand ~ and anchor relative paths at the current working directory."""
+    p = Path(p).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    return Path(os.path.normpath(p))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", default="run",
                     choices=["run"])
-    ap.add_argument("--config", default="config.yaml",
-                    help="config file (default: config.yaml)")
+    ap.add_argument("--sample", required=True,
+                    help="sample name (embedded in output paths)")
+    ap.add_argument("--fasta", required=True, metavar="PATH",
+                    help="reference genome FASTA")
+    ap.add_argument("--enriched", required=True, metavar="PATH",
+                    help="enriched-condition FASTQ")
+    ap.add_argument("--control", required=True, metavar="PATH",
+                    help="control/input FASTQ")
+    ap.add_argument("--id", default=None, metavar="LABEL",
+                    help="run/replicate label embedded in output filenames "
+                         "(default: --sample)")
+    ap.add_argument("--threads", type=int,
+                    default=min(16, os.cpu_count() or 4),
+                    help="tool-level threads (minimap2 -t, cutadapt -j, "
+                         "samtools sort -@; default: min(16, cpu_count))")
+    ap.add_argument("--primers", metavar="PATH",
+                    default=str(REPO / "input" / "PCB114_24_primers.fas"),
+                    help="kit primers FASTA for pychopper (default: "
+                         "input/PCB114_24_primers.fas)")
+    ap.add_argument("--primer-config", metavar="PATH",
+                    default=str(REPO / "input" / "primer_config.txt"),
+                    help="pychopper primer config (default: "
+                         "input/primer_config.txt)")
     ap.add_argument("--only", metavar="STEPS",
                     help="comma-separated step names; run exactly these "
                          "(inputs must already exist)")
@@ -420,20 +437,24 @@ def main() -> int:
                     help="list all steps with stage, inputs and outputs")
     ap.add_argument("--jobs", type=int, default=6,
                     help="max pipeline steps running in parallel (default 6)")
-    ap.add_argument("--threads", type=int, default=None,
-                    help="override config 'threads' (tool-level threads)")
     ap.add_argument("--retries", type=int, default=1,
                     help="retries per failed step (default 1)")
     ap.add_argument("--keep-scratch", action="store_true",
                     help="keep intermediate files of successful steps")
     args = ap.parse_args()
 
-    cfg = load_config(REPO / args.config)
-    if args.threads is not None:
-        cfg["threads"] = args.threads
-    config_path = (REPO / args.config).resolve()
+    cfg = {
+        "sample": args.sample,
+        "id": args.id if args.id is not None else args.sample,
+        "fasta": resolve_path(args.fasta),
+        "enriched": resolve_path(args.enriched),
+        "control": resolve_path(args.control),
+        "threads": args.threads,
+        "primers": resolve_path(args.primers),
+        "primer_config": resolve_path(args.primer_config),
+    }
 
-    steps = build_steps(cfg, config_path)
+    steps = build_steps(cfg)
 
     if args.list:
         for st in steps:
@@ -487,13 +508,13 @@ def main() -> int:
     n_fail = 0
     for layer in layers:
         if len(layer) == 1:
-            if not run_step(layer[0], cfg, args.retries, args.keep_scratch,
+            if not run_step(layer[0], args.retries, args.keep_scratch,
                             args.force):
                 n_fail += 1
         else:
             with concurrent.futures.ThreadPoolExecutor(
                     max_workers=min(args.jobs, len(layer))) as ex:
-                futs = {ex.submit(run_step, st, cfg, args.retries,
+                futs = {ex.submit(run_step, st, args.retries,
                                   args.keep_scratch, args.force): st
                         for st in layer}
                 for fut in concurrent.futures.as_completed(futs):
