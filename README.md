@@ -165,7 +165,8 @@ re-processing anything upstream.
    filtering + boundary BEDs + FASTA, plus an all-peaks enrichment evidence
    table (see *Enrichment evidence table*).
 4. **`call_tts.py`**: per-peak upstream/downstream coverage ratios + drop
-   filtering + BEDs + FASTA.
+   filtering + BEDs + FASTA, plus an all-peaks evidence table (see *TTS
+   evidence table*).
 
 Outputs land in `results/` (mirroring upstream's layout); per-step logs in
 `results/logs/`, resume state in `results/.pipeline_state/` (stages 1–2) and
@@ -238,6 +239,34 @@ full-length transcripts, join on `id` and rank by `ratio`,
 `log2_ratio_pc`, `abundance_rel` or `cov_enriched` as suits your evidence
 model.
 
+## TTS evidence table
+
+Every `call_tts.py` run also writes `tts_evidence_<sample>_<id>.csv`
+(position-sorted, one row per enriched candidate 3′-end peak — **nothing
+is filtered out**). TTS calling never uses the control, so the drop
+threshold is the *only* place candidates can be lost — on the R7A
+validation data, 289 of 758 candidate 3′-ends (38%) fall below
+`--threshold 0.20` and would otherwise vanish without a trace:
+
+| column | meaning |
+|---|---|
+| `id` | stable peak ID `TTS_<strand>_<chr>_<position>` — join key for annotation |
+| `chr`, `strand`, `position` | 3′-end position (`decision_v`) and strand |
+| `rpm_enriched` | enriched-library RPM of the 3′-end peak |
+| `abundance_rel` | `rpm_enriched / max(rpm_enriched)` over all candidate 3′-ends — the strongest gets 1.0; same convention as the TSS table |
+| `rank` | global competition rank by `rpm_enriched` (1 = strongest; equal peaks share a rank) |
+| `mean_upstream`, `mean_downstream` | mean per-base depth in the 20-bp windows around the 3′-end, **gene-oriented**: `mean_upstream` is the window on the transcript's 5′ side for both strands |
+| `ratio` | `mean_downstream / mean_upstream`, computed from the `%.6g`-formatted means exactly like the upstream awk chain |
+| `drop` | `1 − ratio` — the statistic the threshold filters on |
+| `status` | `passed` (drop ≥ threshold) / `dropped` (below) / `gated_zero` (no coverage in the gate window) / `gated_empty` (window clipped to empty at a chromosome end) — the two `gated` states are dropped silently by upstream |
+
+The `passed` rows correspond 1:1 with the threshold-filtered
+`eff_ratios_*.drop.coverage` outputs, which stay upstream-faithful; the
+table is purely additive. For annotating genomes, join on `id` and weigh
+`drop` together with `rpm_enriched`/`abundance_rel`: a 90% coverage drop
+seen in a handful of reads is weaker evidence for a real 3′-end than a
+30% drop backed by thousands.
+
 ## CLI
 
 ```
@@ -309,7 +338,8 @@ python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
 
 `tests/test_equivalence.py` checks the rewritten TSS/TTS annotation against
 brute-force references implementing the original awk semantics on synthetic
-data; `tests/test_tss_evidence.py` checks the all-peaks evidence table;
+data; `tests/test_tss_evidence.py` and `tests/test_tts_evidence.py` check
+the all-peaks evidence tables;
 `tests/test_detect_primers.py` checks primer auto-detection;
 `tests/test_param_hash.py` checks the resume hashes of
 `readprepmap.py`/`peaks.py`. `pixi run test` runs them all.

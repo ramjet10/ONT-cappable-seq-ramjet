@@ -21,6 +21,15 @@ Defaults match the upstream config (drop threshold 0.20, extraction 30 bp
 upstream / 30 bp downstream); --fasta auto-discovers
 input/genome_data/<sample>.fasta, every path has an override flag.
 
+Every run also writes an all-peaks evidence table (tts_evidence_<sample>
+_<id>.csv): one row per enriched 3'-end peak with gene-oriented window
+means, ratio, drop and a status label (passed / dropped / gated), plus
+abundance grading (fraction of the sample's strongest 3'-end peak and its
+global rank). Nothing is filtered out -- unlike TSS calling, TTS never
+uses the control, so the drop threshold is the only place candidates can
+be lost; the table keeps them all as the weight-of-evidence input for
+annotation. The threshold-filtered eff_ratios tables stay upstream-faithful.
+
 Why the rewrite: upstream re-runs `bedtools bamtobed` + `bedtools genomecov`
 over the *entire* BAM/bed file once per peak inside a bash while-loop. At
 bacterial sequencing depth that takes days; this version converts the BAM to
@@ -67,14 +76,17 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import csv
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
-from call_tss import default_fasta, ensure_fai, read_clustered  # noqa: E402
+from call_tss import (assign_global_ranks,  # noqa: E402
+                      default_fasta, ensure_fai, read_clustered)
 from paths import (clustered_csv as _clustered_csv,  # noqa: E402
                    sorted_bam, tts_dir as _tts_dir)
 
@@ -162,18 +174,36 @@ def fmt(x: float) -> str:
     return f"{x:.6g}"
 
 
-def compute_ratios(peaks: list[tuple[str, float, str]],
-                   reads: list, chrom_len: dict[str, int],
-                   sign: str, threshold: float) -> list[str]:
-    """peaks: (chr, dv_numeric, dv_raw_string) in upstream processing order.
-    reads: start-sorted (start, end) list for this strand (single chrom).
-    Returns the output lines (post-threshold is applied here)."""
+def sweep_peaks(peaks: list[tuple[str, float, str]],
+                reads: list, chrom_len: dict[str, int],
+                sign: str) -> list[dict]:
+    """Per-peak window statistics for one sign, in the given peak order.
+
+    Nothing is filtered here -- every peak gets a dict so the all-peaks
+    evidence table can score what the threshold-filtered eff_ratios drop.
+    Means are gene-oriented: the window on the transcript's 5' side is
+    'upstream' for BOTH strands (plus: wA, minus: wB); ratio =
+    downstream/upstream and drop = 1 - ratio likewise. The upstream rounding
+    chain is mirrored exactly: ratio is computed from the %.6g-formatted
+    means and drop from the resulting ratio.
+
+    status per peak:
+      * 'scored'      -- gate mean exists and is > 0, both windows present
+      * 'gated_zero'  -- gate mean is 0 (upstream: peak silently dropped)
+      * 'gated_empty' -- gate window empty, or (plus strand) downstream
+                         window empty at the chromosome end: awk total/NR
+                         -> nan, and nan >= t is false upstream, so the
+                         peak is dropped
+
+    peaks: (chr, dv_numeric, dv_raw_string); reads: start-sorted
+    (start, end) list for this strand (single chrom).
+    """
     bit = RangeBIT(max(chrom_len.values(), default=0) + 2)
     ptr = 0                      # index of next read to add (start-sorted)
     n = len(reads)
     starts = [r[0] for r in reads]
 
-    lines: list[str] = []
+    out: list[dict] = []
     for chrom, dv, dv_raw in peaks:
         P = int(dv)
         L = chrom_len.get(chrom, 0)
@@ -194,37 +224,87 @@ def compute_ratios(peaks: list[tuple[str, float, str]],
         meanA = totA / nrA if nrA else None
         meanB = totB / nrB if nrB else None
 
-        if sign == "plus":
-            # gate: mean over wA ("upstream") must exist and be > 0
-            if meanA is None or meanA == 0:
-                continue
-            if meanB is None:
-                # empty window (P >= L): awk total/NR -> nan, and nan >= t
-                # is false upstream, so the peak is dropped.
-                continue
-            meanB_s = fmt(meanB)
-            ratio = float(meanB_s) / float(fmt(meanA))
-            drop = 1.0 - ratio
-            drop_s = fmt(drop)
-            if float(drop_s) < threshold:
-                continue
-            lines.append(f"{chrom} {P} {P - 20} {fmt(meanA)} "
-                         f"{P} {P + 20} {meanB_s} {fmt(ratio)} {drop_s}")
+        # gene orientation: plus strand runs left->right so wA is upstream;
+        # minus strand runs right->left so wB is the transcript's 5' side
+        m_up, m_down = (meanA, meanB) if sign == "plus" else (meanB, meanA)
+
+        p = {"chr": chrom, "P": P, "dv_raw": dv_raw,
+             "mean_up": m_up, "mean_down": m_down,
+             "mean_up_s": fmt(m_up) if m_up is not None else None,
+             "mean_down_s": fmt(m_down) if m_down is not None else None,
+             "ratio_s": "NA", "drop_s": "NA", "status": "scored"}
+        if m_up is None:
+            p["status"] = "gated_empty"
+        elif m_up == 0:
+            p["status"] = "gated_zero"
+        elif m_down is None:
+            p["status"] = "gated_empty"
         else:
-            # gate: mean over wB (upstream's 'upstreamTTSaverageCoverage')
-            if meanB is None or meanB == 0:
-                continue
-            if meanA is None:      # unreachable for P >= 1; kept for safety
-                continue
-            meanA_s = fmt(meanA)
-            ratio = float(meanA_s) / float(fmt(meanB))
+            ratio = float(p["mean_down_s"]) / float(p["mean_up_s"])
             drop = 1.0 - ratio
-            drop_s = fmt(drop)
-            if float(drop_s) < threshold:
-                continue
-            lines.append(f"{chrom} {P} {P + 20} {fmt(meanB)} "
-                         f"{P} {P - 20} {meanA_s} {fmt(ratio)} {drop_s}")
+            p["ratio_s"] = fmt(ratio)
+            p["drop_s"] = fmt(drop)
+        out.append(p)
+    return out
+
+
+def sweep_lines(sweep: list[dict], sign: str, threshold: float) -> list[str]:
+    """Apply the gates + drop threshold and emit upstream's output lines.
+
+    Line format (space separated, no header), plus strand:
+        chr P (P-20) mean_up P (P+20) mean_down ratio drop
+    minus strand (field order/labels differ upstream):
+        chr P (P+20) mean_up P (P-20) mean_down ratio drop
+    """
+    lines: list[str] = []
+    for p in sweep:
+        if p["status"] != "scored":
+            continue
+        if float(p["drop_s"]) < threshold:
+            continue
+        chrom, P = p["chr"], p["P"]
+        if sign == "plus":
+            lines.append(f"{chrom} {P} {P - 20} {p['mean_up_s']} "
+                         f"{P} {P + 20} {p['mean_down_s']} "
+                         f"{p['ratio_s']} {p['drop_s']}")
+        else:
+            lines.append(f"{chrom} {P} {P + 20} {p['mean_up_s']} "
+                         f"{P} {P - 20} {p['mean_down_s']} "
+                         f"{p['ratio_s']} {p['drop_s']}")
     return lines
+
+
+def sweep_sign(peaks: list[tuple[str, float, str]],
+               bed_by_strand: dict[str, list], chrom_len: dict[str, int],
+               sign: str) -> list[dict]:
+    """Sweep results for one sign across the whole reference.
+
+    Single-chrom references sweep once; multi-contig references sweep per
+    chromosome and re-sort by peak position to mimic upstream's global
+    numeric peak order (`sort -k15 -n` ignores the chromosome)."""
+    if len(chrom_len) == 1:
+        chrom = next(iter(chrom_len))
+        return sweep_peaks(peaks, bed_by_strand.get(chrom, []), chrom_len,
+                           sign)
+    per_chrom: dict[str, list] = {}
+    for p in peaks:
+        per_chrom.setdefault(p[0], []).append(p)
+    out: list[dict] = []
+    for chrom, pl in per_chrom.items():
+        out.extend(sweep_peaks(pl, bed_by_strand.get(chrom, []),
+                               {chrom: chrom_len[chrom]}, sign))
+    out.sort(key=lambda d: d["P"])
+    return out
+
+
+def compute_ratios(peaks: list[tuple[str, float, str]],
+                   reads: list, chrom_len: dict[str, int],
+                   sign: str, threshold: float) -> list[str]:
+    """peaks: (chr, dv_numeric, dv_raw_string) in upstream processing order.
+    reads: start-sorted (start, end) list for this strand (single chrom).
+    Returns the output lines (post-threshold is applied here)."""
+    return sweep_lines(sweep_peaks(peaks, reads, chrom_len, sign), sign,
+                       threshold)
 
 
 def main() -> int:
@@ -287,6 +367,7 @@ def main() -> int:
     bed = read_bam_bed(bam)
 
     eff_files: dict[str, Path] = {}
+    ev_inputs: list[tuple[str, list[dict], list[dict]]] = []
     for sign in ("plus", "minus"):
         clustered = _clustered_csv(peaks_dir, sample, ident, "enriched", 3,
                                    sign)
@@ -297,31 +378,53 @@ def main() -> int:
         rows = read_clustered(clustered)
         # upstream: sort -t',' -k15 -n -u (numeric on decision_v, unique by
         # that key) then skip header; de-dup keeps the first row per value.
+        # peaks and recs stay parallel (same order) for the evidence table.
         seen: set[float] = set()
-        peaks: list[tuple[str, float, str]] = []
+        pairs: list[tuple[tuple[str, float, str], dict]] = []
         for rec in rows:
             dv = float(rec["decision_v"])
             if dv in seen:
                 continue
             seen.add(dv)
-            peaks.append((rec["chr"], dv, rec["decision_v"]))
-        peaks.sort(key=lambda t: t[1])
+            pairs.append(((rec["chr"], dv, rec["decision_v"]), rec))
+        pairs.sort(key=lambda t: t[0][1])
+        peaks = [p for p, _ in pairs]
+        recs = [r for _, r in pairs]
 
         print(f"[tts] {sign}: {len(peaks)} unique peak positions")
         # read_bam_bed keys by BED strand symbol, not by chain name
         bed_strand = bed.get("+" if sign == "plus" else "-", {})
-        if len(chrom_len) == 1:
-            chrom = next(iter(chrom_len))
-            lines = compute_ratios(peaks, bed_strand.get(chrom, []),
-                                   chrom_len, sign, args.threshold)
-        else:
-            lines = _multi_chrom(peaks, bed_strand, chrom_len, sign,
-                                 args.threshold)
+        sweep = sweep_sign(peaks, bed_strand, chrom_len, sign)
+        lines = sweep_lines(sweep, sign, args.threshold)
         out = outdir / f"eff_ratios_{sample}_{ident}.{sign}.drop.coverage"
         out.write_text("".join(l + "\n" for l in lines))
         eff_files[sign] = out
         print(f"[tts] {sign}: {len(lines)} peaks pass drop >= "
               f"{args.threshold}")
+        ev_inputs.append((sign, sweep, recs))
+
+    # all-peaks evidence table: one row per enriched 3'-end candidate,
+    # scored (not filtered) -- the weight-of-evidence input for annotation.
+    # Unlike TSS calling, TTS never uses the control, so the drop threshold
+    # is the only place candidates can be lost; the table keeps them all.
+    max_rpm = max(float(r["RPM"]) for _, _, recs in ev_inputs for r in recs)
+    ev_rows: list[list[str]] = []
+    for sign, sweep, recs in ev_inputs:
+        ev_rows += build_tts_evidence_rows(sweep, recs, sign,
+                                           args.threshold, max_rpm)
+    assign_global_ranks(ev_rows, TTS_EVIDENCE_COLS)
+    ev_rows.sort(key=lambda r: (r[1], r[2], int(float(r[3])), r[0]))
+    ev_csv = outdir / f"tts_evidence_{sample}_{ident}.csv"
+    with open(ev_csv, "w", newline="") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(TTS_EVIDENCE_COLS)
+        w.writerows(ev_rows)
+    counts = Counter(r[-1] for r in ev_rows)
+    gated = counts.get("gated_zero", 0) + counts.get("gated_empty", 0)
+    print(f"[tts] evidence: {len(ev_rows)} candidate 3' ends "
+          f"({counts.get('passed', 0)} passed, "
+          f"{counts.get('dropped', 0)} dropped, "
+          f"{gated} gated) -> {ev_csv.name}")
 
     # ---- bed files, correction, sequence extraction ------------------------
     up = args.upstream
@@ -357,22 +460,45 @@ def main() -> int:
     return 0
 
 
-def _multi_chrom(peaks, bed_by_strand, chrom_len, sign, threshold):
-    """Fallback for multi-contig references: one Fenwick tree per chrom."""
-    # Run compute_ratios per chrom, then re-sort combined lines by peak
-    # position to mimic upstream's global numeric peak order.
-    all_lines = []
-    per_chrom: dict[str, list] = {}
-    for chrom, dv, dv_raw in peaks:
-        per_chrom.setdefault(chrom, []).append((chrom, dv, dv_raw))
-    for chrom, pl in per_chrom.items():
-        if not pl:
-            continue
-        reads = bed_by_strand.get(chrom, [])
-        all_lines.extend(compute_ratios(pl, reads, {chrom: chrom_len[chrom]},
-                                        sign, threshold))
-    all_lines.sort(key=lambda l: int(l.split(" ")[1]))
-    return all_lines
+# Columns of the all-peaks TTS evidence table (one row per enriched 3'-end
+# candidate peak; nothing is filtered out). Gene-oriented means: 'upstream'
+# is the transcript's 5' side for both strands. See README "TTS evidence".
+TTS_EVIDENCE_COLS = [
+    "id", "chr", "strand", "position",
+    "rpm_enriched", "abundance_rel", "rank",
+    "mean_upstream", "mean_downstream", "ratio", "drop", "status",
+]
+
+
+def build_tts_evidence_rows(sweep: list[dict], recs: list[dict], sign: str,
+                            threshold: float,
+                            max_rpm: float) -> list[list[str]]:
+    """One evidence row per enriched 3'-end candidate peak (no filtering).
+
+    `sweep` and `recs` are parallel lists in the same (upstream processing)
+    order: the sweep dicts from sweep_sign()/sweep_peaks() and the
+    de-duplicated clustered-CSV records the peaks were drawn from. The
+    status label merges the gate outcome with the threshold decision
+    (passed / dropped / gated_zero / gated_empty); abundance_rel is the
+    peak's RPM fraction of the sample's strongest 3'-end peak (both strands
+    pooled), and `rank` is left empty -- assign_global_ranks() fills it once
+    both strands are concatenated.
+    """
+    rows: list[list[str]] = []
+    for p, rec in zip(sweep, recs):
+        rpm = float(rec["RPM"])
+        status = p["status"]
+        if status == "scored":
+            status = ("passed" if float(p["drop_s"]) >= threshold
+                      else "dropped")
+        rows.append([
+            f"TTS_{sign}_{p['chr']}_{p['dv_raw']}",
+            p["chr"], sign, p["dv_raw"],
+            f"{rpm:.6g}", f"{rpm / max_rpm:.6g}", "",  # rank: see below
+            p["mean_up_s"] or "NA", p["mean_down_s"] or "NA",
+            p["ratio_s"], p["drop_s"], status,
+        ])
+    return rows
 
 
 if __name__ == "__main__":

@@ -270,7 +270,8 @@ def build_evidence_rows(enr: list[dict], ctl: list[dict], sign: str,
     return rows
 
 
-def assign_global_ranks(rows: list[list[str]]) -> None:
+def assign_global_ranks(rows: list[list[str]],
+                        cols: list[str] | None = None) -> None:
     """Fill the 'rank' column in place: competition rank by rpm_enriched.
 
     Rank 1 = strongest enriched peak in the sample (both strands pooled);
@@ -278,9 +279,13 @@ def assign_global_ranks(rows: list[list[str]]) -> None:
     skipped (1224-style). Ranks are parsed from the formatted rpm_enriched
     strings, so peaks whose RPMs differ only beyond 6 significant digits
     tie -- immaterial for integer-coverage peaks.
+
+    `cols` defaults to the TSS evidence layout; pass e.g.
+    call_tts.TTS_EVIDENCE_COLS to rank another table with the same columns.
     """
-    rpm_i = EVIDENCE_COLS.index("rpm_enriched")
-    rank_i = EVIDENCE_COLS.index("rank")
+    cols = EVIDENCE_COLS if cols is None else cols
+    rpm_i = cols.index("rpm_enriched")
+    rank_i = cols.index("rank")
     rpms = [float(r[rpm_i]) for r in rows]
     order = sorted(range(len(rows)), key=lambda i: -rpms[i])
     current, prev = 0, None
