@@ -45,3 +45,7 @@ def tts_dir(results_dir: Path, sample: str, ident: str) -> Path:
 
 def tx_dir(results_dir: Path, sample: str, ident: str) -> Path:
     return results_dir / "transcripts" / sample / ident
+
+
+def annotation_dir(results_dir: Path, sample: str, ident: str) -> Path:
+    return results_dir / "annotation" / sample / ident

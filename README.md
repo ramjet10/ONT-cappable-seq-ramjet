@@ -17,6 +17,7 @@ expensive upstream ones:
 | `call_tss.py` | 3. TSS calling | 5′ peak CSVs | CLI flags |
 | `call_tts.py` | 4. TTS calling | 3′ peak CSVs + BAM | CLI flags |
 | `transcripts.py` | 5. transcript annotation | evidence tables + BAM | CLI flags |
+| `annotate.py` | 6. genome annotation | GenBank + transcripts table | CLI flags |
 
 All code in this repository is original (no code is copied from upstream);
 the scientific methods are attributed in [ATTRIBUTION.md](ATTRIBUTION.md).
@@ -72,6 +73,7 @@ pixi run python peaks.py --sample R7A                         # stage 2
 pixi run python call_tss.py --sample R7A --id R7A             # stage 3: TSS
 pixi run python call_tts.py --sample R7A --id R7A             # stage 4: TTS
 pixi run python transcripts.py --sample R7A --id R7A          # stage 5: transcripts
+pixi run python annotate.py --sample R7A --id R7A             # stage 6: genome annotation
 ```
 
 Input data layout (large files are gitignored):
@@ -81,6 +83,10 @@ input/
   fastq_data/<sample>_enrich_*.fastq      # enriched condition
   fastq_data/<sample>_control_*.fastq     # input/control condition
   genome_data/<sample>.fasta              # reference genome (single FASTA)
+  genome_data/*.gbff                      # reference GenBank (stage 6, optional
+                                          #   --gbk override; auto-discovered)
+  genome_data/ncbi_dataset/**/genomic.gff # RefSeq GFF (stage 6 reference track,
+                                          #   optional; auto-discovered)
   PCB114_24_primers.fas                   # kit primers (pychopper)
   primer_config.txt
 ```
@@ -173,6 +179,10 @@ re-processing anything upstream.
    enriched reads that connect them and annotates the transcript repertoire
    (see *Transcript annotation*). Pure consumer — no resume state, re-run
    freely.
+6. **`annotate.py`**: maps the transcripts table onto the reference GenBank
+   record and emits the NCBI submission artifact set — annotated `.gbff`,
+   combined GFF3 (RefSeq + predictions), genome FASTA, table2asn `.tbl` and
+   submission notes (see *Genome annotation*). Pure consumer — re-run freely.
 
 Outputs land in `results/` (mirroring upstream's layout); per-step logs in
 `results/logs/`, resume state in `results/.pipeline_state/` (stages 1–2) and
@@ -188,9 +198,9 @@ are always regenerated; failed steps have their partial outputs deleted and
 are retried `--retries` times (default 1) before the run stops. Kill the
 run at any time and re-run the same command to resume.
 
-`call_tss.py` / `call_tts.py` / `transcripts.py` always run (they take
-seconds–minutes) and write to a fresh `--outdir` if you want to compare
-parameter choices side by side.
+`call_tss.py` / `call_tts.py` / `transcripts.py` / `annotate.py` always run
+(they take seconds–minutes) and write to a fresh `--outdir` if you want to
+compare parameter choices side by side.
 
 ### Re-tuning TSS/TTS without re-processing
 
@@ -333,6 +343,74 @@ alternative promoters. Rows whose TSS is `not_enriched` or whose TTS is
 `dropped` still appear (163 observed rows have a `not_enriched` TSS): the
 evidence columns carry the weight, the table does not pre-judge.
 
+## Genome annotation
+
+`annotate.py` (stage 6) turns the transcript repertoire into an annotated
+genome ready for NCBI submission. It is a pure consumer of the transcripts
+table (the self-contained evidence join) and adds **no new calling logic**.
+
+```bash
+pixi run python annotate.py --sample R7A --id R7A
+# optional: --gbk F --tx F --tss-evidence F --tts-evidence F --ref-gff F
+#           --tx-key ncRNA --locus-prefix cappable --predicted-length 1000
+#           --terminator-window 25 --only-observed
+```
+
+**Inputs.** The reference GenBank flatfile (auto-discovered from
+`input/genome_data/*.gbff|*.gb`, or `--gbk`) plus the transcripts CSV from
+stage 5. The TSS/TTS evidence tables are loaded opportunistically to enrich
+the `/note` fields (abundance grades); the official RefSeq GFF
+(`input/genome_data/ncbi_dataset/**/genomic.gff`, auto-discovered or
+`--ref-gff`) becomes the reference track of the combined GFF.
+
+**Transcript representation** (one transcript per TSS):
+
+- observed rows are grouped by their TSS; the terminator with the most
+  spanning reads is the *top hit* and becomes the transcript's 3′ end
+  (`ncRNA` feature, TSS→top-hit TTS);
+- the remaining observed terminators for the same TSS are **alternative
+  termination sites**: each becomes its own `regulatory` feature with
+  `/regulatory_class="terminator"` (the NCBI-valid key since the standalone
+  `terminator` key was retired in 2014), named with its evidence values
+  (`term_<pos>_drop<drop>_span<span>`) so neighbouring and distant TSSs stay
+  directly comparable in the browser;
+- `tss_only` rows become **predicted-length transcripts**
+  (`--predicted-length`, default 1000 bp) marked `predicted; 3′ end not
+  observed` — a missing 3′ end is never treated as evidence against a
+  transcript;
+- `tts_only` rows become unlinked terminator annotations;
+- `--only-observed` restricts the output to fully-linked transcripts.
+
+Every feature's `/note` (GenBank) / `note` + `Name` (GFF) carries the full
+weight of evidence joined in by stage 5: TSS enrichment label, ratio,
+abundance grade and rank; TTS drop, status, RPM and rank; spanning and
+one-end read counts. Locus tags are `cappable_<sample>_<NNNNN>` in genomic
+order (collision-free against RefSeq `RS#####` tags; `--locus-prefix`
+overrides).
+
+**Coordinates.** Pipeline positions are 0-based BED decision points;
+GenBank/GFF features are 1-based inclusive. A plus-strand transcript
+`[tss, tts)` is written `(tss+1)..(tts)`; a minus-strand `[tts, tss)` is
+written `complement(tts+1)..(tss)`. Terminator features are display windows
+centred on the TTS decision point (`--terminator-window`, default 25 bp),
+clamped to the molecule.
+
+**Outputs** (`results/annotation/<sample>/<ident>/`):
+
+| file | contents |
+|---|---|
+| `<sample>_annotated.gbff` | reference GenBank + new `ncRNA`/`regulatory` features (all pre-existing features kept) — the authoritative artifact |
+| `<sample>_annotation.gff` | combined GFF3: official RefSeq track (`source=RefSeq` / `Protein Homology`) + predictions (`source=cappable-seq`) — two toggleable IGV tracks (GFF3 has no native track directive; filter by `source`) |
+| `<sample>_genome.fna` | genome FASTA for submission |
+| `<sample>.tbl` | table2asn feature table (best effort; compound `join()` CDS are skipped with a warning — they are preserved in the `.gbff`) |
+| `<sample>_submission_notes.txt` | what was added, evidence summary, NCBI submission checklist |
+
+On the R7A validation data: 12,678 reference features + **3,198 new
+features** = 15,876 (756 observed transcripts from 1,575 linked rows, 2,119
+predicted `tss_only` transcripts, 317 alternative terminators after
+de-duplication, 6 unlinked terminators). The annotated record round-trips
+through BioPython with all coordinates and qualifiers intact.
+
 ## CLI
 
 ```
@@ -365,6 +443,11 @@ python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
 python transcripts.py --sample S [--id I] [--results DIR]
   [--bam F] [--tss-evidence F] [--tts-evidence F] [--outdir DIR]
   [--tolerance 15] [--min-spanning 1]
+
+python annotate.py --sample S [--id I] [--results DIR]
+  [--gbk F] [--tx F] [--tss-evidence F] [--tts-evidence F] [--ref-gff F]
+  [--outdir DIR] [--tx-key ncRNA] [--locus-prefix cappable]
+  [--predicted-length 1000] [--terminator-window 25] [--only-observed]
 ```
 
 ## Deviations from upstream (deliberate)
@@ -411,6 +494,9 @@ brute-force references implementing the original awk semantics on synthetic
 data; `tests/test_tss_evidence.py` and `tests/test_tts_evidence.py` check
 the all-peaks evidence tables; `tests/test_transcripts.py` checks the
 read–boundary pairing rule and the transcript annotation table;
+`tests/test_annotate.py` checks the coordinate conversion (0-based BED →
+1-based GenBank/GFF, both strands), the transcript/terminator representation
+rules and the submission writers;
 `tests/test_detect_primers.py` checks primer auto-detection;
 `tests/test_param_hash.py` checks the resume hashes of
 `readprepmap.py`/`peaks.py`. `pixi run test` runs them all.

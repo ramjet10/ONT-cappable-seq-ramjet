@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""
+ONT cappable-seq: genome annotation (stage 6) -- standalone, flag-driven.
+
+Turns the called transcript boundaries into an annotated genome ready for NCBI
+submission. Consumes the reference GenBank flatfile plus the TSS / TTS /
+transcript tables written by call_tss.py, call_tts.py and transcripts.py, and
+emits the submission artifact set:
+
+  python annotate.py --sample R7A --id R7A
+
+Method
+------
+The transcripts table is the single source of transcript truth: every row is
+one annotated transcript candidate with its weight of evidence already joined
+in (TSS enrichment ratio + label, TTS drop + status, RPM and competition rank
+for both ends, one-end and spanning-read counts). This tool adds NO new
+calling logic -- it only maps those rows onto genome features.
+
+Transcript representation (one transcript per TSS):
+  * observed rows are grouped by their TSS. The terminator with the most
+    spanning reads is the transcript's "top hit" and becomes its 3' end; the
+    transcript is annotated from the TSS to that terminator.
+  * the remaining (non-top-hit) observed terminators for the same TSS are
+    alternative termination sites: each is annotated as its own NCBI-standard
+    regulatory feature (/regulatory_class="terminator") whose name carries the
+    evidence values (drop, spanning reads, RPM, rank) so neighbouring and
+    distant TSSs stay directly comparable in the browser.
+  * tss_only rows (TSS with no observed terminator) become predicted-length
+    transcripts (--predicted-length, default 1000 bp) clearly marked as
+    predicted; a missing 3' end is NOT evidence against the transcript.
+  * tts_only rows (terminator with no TSS partner) become terminator
+    annotations. Nothing is dropped by default; --only-observed restricts the
+    output to fully-linked transcripts.
+
+Spanning reads only ever ADD evidence. Coordinates: pipeline positions are
+0-based BED decision points; GenBank/GFF features are 1-based inclusive, so a
+plus-strand transcript spanning [tss, tts) is written (tss+1)..(tts) and a
+minus-strand transcript spanning [tts, tss) is written complement(tts+1)..(tss).
+
+Outputs (results/annotation/<sample>/<ident>/):
+  * <sample>_annotated.gbff      -- reference GenBank + new ncRNA / regulatory
+                                    features (all pre-existing features kept)
+  * <sample>_annotation.gff      -- combined GFF3: official RefSeq track
+                                    (source=RefSeq) + predictions (source=
+                                    cappable-seq), two toggleable IGV tracks
+  * <sample>_genome.fna          -- genome FASTA for submission
+  * <sample>.tbl                 -- table2asn feature table (best effort)
+  * <sample>_submission_notes.txt-- what was added, evidence summary, NCBI
+                                    submission checklist
+
+The tool is a pure consumer of existing outputs and keeps no resume state.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import glob
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "scripts"))
+
+from Bio import SeqIO  # noqa: E402
+from Bio.SeqFeature import (CompoundLocation,  # noqa: E402
+                            FeatureLocation, SeqFeature)
+from paths import (annotation_dir as _ann_dir,  # noqa: E402
+                   tss_dir as _tss_dir, tts_dir as _tts_dir,
+                   tx_dir as _tx_dir)
+
+# --- feature keys / naming defaults (see README "Genome annotation") --------
+TX_KEY = "ncRNA"                 # transcript feature key (--tx-key)
+TERM_KEY = "regulatory"          # terminators: regulatory + class=terminator
+TERM_CLASS = "terminator"        # /regulatory_class value
+PRED_SOURCE = "cappable-seq"     # GFF source column for predicted features
+REF_SOURCE = "RefSeq"            # GFF source for the reference track
+DEFAULT_PRED_LEN = 1000          # bp, tss_only predicted 3' extent
+DEFAULT_TERM_WINDOW = 25         # bp display window for terminator features
+
+
+# --- coordinate helpers -----------------------------------------------------
+# Pipeline positions are 0-based BED decision points. A plus-strand transcript
+# spans [tss, tts) (tss < tts); a minus-strand transcript spans [tts, tss)
+# (tts < tss). BioPython FeatureLocation also takes 0-based half-open coords
+# and writes complement(...) automatically for strand=-1.
+
+def tx_location(tss: int, tts: int, strand: str) -> FeatureLocation:
+    """0-based half-open FeatureLocation for a TSS->TTS transcript span."""
+    if strand == "plus":
+        return FeatureLocation(min(tss, tts), max(tss, tts), strand=1)
+    return FeatureLocation(min(tss, tts), max(tss, tts), strand=-1)
+
+
+def term_location(tts: int, strand: str, window: int, genome_len: int):
+    """0-based half-open FeatureLocation for a terminator display window.
+
+    The window is centred on the TTS decision point and clamped to the
+    molecule; it is a browser display convenience, not a measured extent.
+    """
+    half = window // 2
+    start = max(0, min(tts - half, genome_len - window))
+    strand_i = 1 if strand == "plus" else -1
+    return FeatureLocation(start, start + window, strand=strand_i)
+
+
+def clamp_span(start: int, end: int, genome_len: int):
+    return max(0, start), max(0, min(end, genome_len))
+
+
+# --- evidence tables (optional enrichment) ---------------------------------
+
+def load_csv(path: Path) -> list[dict]:
+    with open(path, newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def index_by_pos(rows: list[dict]) -> dict:
+    """{(chr, strand, position:int): row}; first row wins on duplicates."""
+    out: dict = {}
+    for r in rows:
+        try:
+            pos = int(float(r["position"]))
+        except (KeyError, ValueError):
+            continue
+        out.setdefault((r.get("chr"), r.get("strand"), pos), r)
+    return out
+
+
+def fnum(row: dict, key: str, fmt: str = "%g") -> str:
+    """Format an optional numeric evidence column, '' when absent."""
+    v = (row or {}).get(key, "")
+    if v in (None, "", "NA"):
+        return ""
+    try:
+        return fmt % float(v)
+    except ValueError:
+        return str(v)
+
+
+# --- GFF3 attribute escaping ------------------------------------------------
+
+_GFF_ESCAPES = {"%": "%25", ";": "%3B", "=": "%3D", ",": "%2C",
+                "&": "%26", " ": "%20", "\t": "%09"}
+
+
+def gff_escape(value: str) -> str:
+    """Percent-encode GFF3 attribute-value delimiters (order matters: % first)."""
+    out = []
+    for ch in value:
+        out.append(_GFF_ESCAPES.get(ch, ch))
+    return "".join(out)
+
+
+# --- prediction building ----------------------------------------------------
+
+def _tx_note(r: dict, tss_ev: dict, linkage: str) -> str:
+    """Human-readable /note for a transcript feature (GenBank, quoted)."""
+    tss = tss_ev.get((r["chr"], r["strand"], int(float(r["tss"])))) if tss_ev else None
+    parts = [f"cappable-seq transcript (linkage={linkage})"]
+    if r["linkage"] == "observed":
+        parts.append(f"spanning_reads={r['spanning_reads']}")
+        if r.get("rank"):
+            parts.append(f"tx_rank={r['rank']}")
+    else:
+        parts.append("3' end not observed; predicted extent")
+        parts.append(f"5prime_reads={r.get('tss_5prime_reads', '')}")
+    # TSS weight of evidence
+    tss_bits = [f"TSS={r['tss']}"]
+    if r.get("tss_evidence"):
+        tss_bits.append(f"evidence={r['tss_evidence']}")
+    if r.get("tss_ratio"):
+        tss_bits.append(f"ratio={fnum(r, 'tss_ratio')}")
+    if tss_ev and tss:
+        ab = fnum(tss, "abundance_rel")
+        if ab:
+            tss_bits.append(f"abundance={ab}")
+    if r.get("tss_rank"):
+        tss_bits.append(f"tss_rank={r['tss_rank']}")
+    parts.append("; ".join(tss_bits))
+    # TTS weight of evidence (observed transcripts only)
+    if r["linkage"] == "observed" and r.get("tts"):
+        tts_bits = [f"TTS={r['tts']}"]
+        if r.get("tts_status"):
+            tts_bits.append(f"status={r['tts_status']}")
+        if r.get("tts_drop"):
+            tts_bits.append(f"drop={fnum(r, 'tts_drop')}")
+        if r.get("tts_rpm_enriched"):
+            tts_bits.append(f"rpm={fnum(r, 'tts_rpm_enriched')}")
+        if r.get("tts_rank"):
+            tts_bits.append(f"tts_rank={r['tts_rank']}")
+        parts.append("; ".join(tts_bits))
+    parts.append("inference=ONT cappable-seq TSS/TTS mapping")
+    return "; ".join(parts)
+
+
+def _term_note(r: dict, kind: str, tts_ev: dict = None) -> str:
+    """/note for a terminator feature. kind: alt | no_tss."""
+    label = ("alternative terminator (non-top-hit for a linked TSS)"
+             if kind == "alt" else
+             "terminator (no linked TSS)")
+    parts = [f"cappable-seq {label}"]
+    if r.get("spanning_reads") and r["spanning_reads"] != "0":
+        parts.append(f"spanning_reads={r['spanning_reads']}")
+    if r.get("tts_3prime_reads"):
+        parts.append(f"3prime_reads={r['tts_3prime_reads']}")
+    if r.get("tts_drop"):
+        parts.append(f"drop={fnum(r, 'tts_drop')}")
+    if r.get("tts_status"):
+        parts.append(f"status={r['tts_status']}")
+    if r.get("tts_rpm_enriched"):
+        parts.append(f"rpm={fnum(r, 'tts_rpm_enriched')}")
+    if r.get("tts_rank"):
+        parts.append(f"tts_rank={r['tts_rank']}")
+    if tts_ev and r.get("tts"):
+        trow = tts_ev.get((r["chr"], r["strand"], int(float(r["tts"]))))
+        ab = fnum(trow, "abundance_rel")
+        if ab:
+            parts.append(f"abundance={ab}")
+    parts.append("inference=ONT cappable-seq TSS/TTS mapping")
+    return "; ".join(parts)
+
+
+def build_predictions(rows: list[dict], tss_ev: dict, tts_ev: dict, args,
+                      genome_len: int):
+    """Map transcript-table rows onto genome-feature prediction dicts.
+
+    Returns a list of dicts with keys: kind (tx|term), chr, strand, loc
+    (FeatureLocation), start_0, end_0, note, name, is_term, linkage.
+    """
+    preds: list[dict] = []
+    seen_term: set = set()          # dedup terminators by (chr, strand, pos)
+
+    def add_term(r: dict, kind: str):
+        strand = r["strand"]
+        pos = int(float(r["tts"]))
+        key = (r["chr"], strand, pos)
+        if key in seen_term:
+            return
+        seen_term.add(key)
+        loc = term_location(pos, strand, args.term_window, genome_len)
+        drop = fnum(r, "tts_drop") or "NA"
+        span = r.get("spanning_reads") or r.get("tts_3prime_reads") or "0"
+        preds.append({
+            "kind": "term", "chr": r["chr"], "strand": strand, "loc": loc,
+            "start_0": loc.start, "end_0": loc.end,
+            "note": _term_note(r, kind, tts_ev),
+            "name": f"term_{pos}_drop{drop}_span{span}",
+            "is_term": True, "linkage": r["linkage"],
+        })
+
+    # group observed rows by TSS -> one transcript per TSS
+    if args.only_observed:
+        rows = [r for r in rows if r["linkage"] == "observed"]
+    by_tss: dict = defaultdict(list)
+    for r in rows:
+        if r["linkage"] == "observed" and r.get("tss") and r.get("tts"):
+            by_tss[(r["chr"], r["strand"], int(float(r["tss"])))] .append(r)
+
+    for (chrom, strand, tss), grp in by_tss.items():
+        # top hit = most spanning reads; tie -> smaller TTS (deterministic)
+        grp.sort(key=lambda r: (-int(r["spanning_reads"]), int(float(r["tts"]))))
+        top = grp[0]
+        t1, t2 = int(float(top["tss"])), int(float(top["tts"]))
+        s0, e0 = clamp_span(min(t1, t2), max(t1, t2), genome_len)
+        loc = FeatureLocation(s0, e0, strand=1 if strand == "plus" else -1)
+        preds.append({
+            "kind": "tx", "chr": chrom, "strand": strand, "loc": loc,
+            "start_0": s0, "end_0": e0,
+            "note": _tx_note(top, tss_ev, "observed"),
+            "name": f"tx_{tss}_span{top['spanning_reads']}",
+            "is_term": False, "linkage": "observed",
+        })
+        for r in grp[1:]:                  # non-top-hit terminators
+            add_term(r, "alt")
+
+    # tss_only -> predicted-length transcripts; tts_only -> terminators
+    for r in rows:
+        link = r["linkage"]
+        if link == "tss_only":
+            strand = r["strand"]
+            tss = int(float(r["tss"]))
+            if strand == "plus":
+                s0, e0 = clamp_span(tss, tss + args.predicted_length, genome_len)
+            else:
+                s0, e0 = clamp_span(tss - args.predicted_length, tss, genome_len)
+            loc = FeatureLocation(s0, e0, strand=1 if strand == "plus" else -1)
+            preds.append({
+                "kind": "tx", "chr": r["chr"], "strand": strand, "loc": loc,
+                "start_0": s0, "end_0": e0,
+                "note": _tx_note(r, tss_ev, "tss_only"),
+                "name": f"tx_{tss}_predicted",
+                "is_term": False, "linkage": "tss_only",
+            })
+        elif link == "tts_only":
+            add_term(r, "no_tss")
+
+    # deterministic order: genomic position, then kind, then name
+    preds.sort(key=lambda p: (p["chr"], p["strand"], p["start_0"], p["end_0"],
+                              p["kind"], p["name"]))
+    return preds
+
+
+def assign_locus_tags(preds: list[dict], prefix: str, sample: str) -> None:
+    """Give every prediction a unique locus_tag in genomic order (in place)."""
+    for i, p in enumerate(preds, 1):
+        p["locus_tag"] = f"{prefix}_{sample}_{i:05d}"
+
+
+# --- output writers ---------------------------------------------------------
+
+def add_features_to_record(rec, preds: list[dict], tx_key: str) -> None:
+    """Attach the predicted features to the GenBank record (in place)."""
+    for p in preds:
+        ftype = TERM_KEY if p["is_term"] else tx_key
+        feat = SeqFeature(p["loc"], type=ftype, qualifiers={
+            "locus_tag": [p["locus_tag"]],
+            "note": [p["note"]],
+        })
+        if p["is_term"]:
+            feat.qualifiers["regulatory_class"] = [TERM_CLASS]
+        rec.features.append(feat)
+
+
+def write_combined_gff(ref_gff, preds, rec, out_path) -> bool:
+    """RefSeq track (official GFF) + cappable-seq prediction track, one file.
+
+    Returns True if a reference track was included.
+    """
+    seqid = rec.id
+    lines: list[str] = []
+    have_ref = bool(ref_gff and ref_gff.exists())
+    if have_ref:
+        lines.extend(ref_gff.read_text().splitlines())
+    else:
+        lines.append("##gff-version 3")
+        lines.append(f"##sequence-region {seqid} 1 {len(rec.seq)}")
+    for p in preds:
+        start1 = p["loc"].start + 1            # 0-based -> 1-based inclusive
+        end1 = p["loc"].end                    # 0-based excl == 1-based incl
+        strand = "+" if p["loc"].strand == 1 else "-"
+        ftype = TERM_KEY if p["is_term"] else TX_KEY
+        attrs = [f"ID={p['locus_tag']}",
+                 f"Name={gff_escape(p['name'])}",
+                 f"locus_tag={p['locus_tag']}",
+                 f"note={gff_escape(p['note'])}"]
+        if p["is_term"]:
+            attrs.append(f"regulatory_class={TERM_CLASS}")
+        lines.append(f"{seqid}\t{PRED_SOURCE}\t{ftype}\t{start1}\t{end1}\t"
+                     f".\t{strand}\t.\t" + ";".join(attrs))
+    out_path.write_text("\n".join(lines) + "\n")
+    return have_ref
+
+
+def write_fna(rec, out_path) -> None:
+    with open(out_path, "w") as fh:
+        fh.write(f">{rec.id} {rec.description}\n")
+        seq = str(rec.seq)
+        for i in range(0, len(seq), 70):
+            fh.write(seq[i:i + 70] + "\n")
+
+
+def write_tbl(rec, out_path) -> int:
+    """table2asn feature table (best effort). Returns # compound features skipped."""
+    def clean(v: str) -> str:
+        return v.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+
+    lines = [f">Feature {rec.id}"]
+    skipped = 0
+    for f in rec.features:
+        if f.type == "source":
+            continue
+        loc = f.location
+        if isinstance(loc, CompoundLocation):
+            skipped += 1                       # join() not representable simply
+            continue
+        start1, end1 = loc.start + 1, loc.end
+        if loc.strand == -1:                   # feature orientation: 5' first
+            lines.append(f"{end1}\t{start1}\t{f.type}")
+        else:
+            lines.append(f"{start1}\t{end1}\t{f.type}")
+        for qk in sorted(f.qualifiers):
+            for v in f.qualifiers[qk]:
+                lines.append(f"\t\t\t{qk}\t{clean(v)}")
+    out_path.write_text("\n".join(lines) + "\n")
+    return skipped
+
+
+def write_notes(out_path, rec, preds, args, counts, skipped_compound,
+                inputs, have_ref) -> None:
+    n_tx = counts.get("tx_observed", 0) + counts.get("tx_pred", 0)
+    lines = [
+        "Cappable-seq genome annotation -- submission notes",
+        "=" * 52,
+        f"Sample: {args.sample}   ID: {args.id or args.sample}",
+        f"Reference record: {rec.id} ({rec.description})",
+        f"Genome length: {len(rec.seq):,} bp",
+        "",
+        "Inputs consumed:",
+    ]
+    for label, path in inputs:
+        lines.append(f"  {label}: {path}")
+    lines += [
+        "",
+        "Features added by cappable-seq (source=cappable-seq):",
+        f"  transcripts (observed, TSS->top-hit terminator): {counts.get('tx_observed', 0)}",
+        f"  transcripts (predicted, tss_only, --predicted-length "
+        f"{args.predicted_length} bp): {counts.get('tx_pred', 0)}",
+        f"  terminators (alternative, non-top-hit): {counts.get('term_alt', 0)}",
+        f"  terminators (no linked TSS, tts_only): {counts.get('term_no_tss', 0)}",
+        f"  total new features: {len(preds)}",
+        "",
+        "Feature representation:",
+        f"  transcripts  -> '{args.tx_key}' features (one per TSS; the top-hit",
+        "                   terminator, most spanning reads, is the 3' end)",
+        f"  terminators  -> '{TERM_KEY}' /regulatory_class=\"{TERM_CLASS}\";",
+        "                   non-top-hit and unlinked terminators carry their",
+        "                   evidence values (drop / spanning reads / RPM / rank)",
+        "                   in the feature name and /note.",
+        "  locus_tags    -> "
+        f"{args.locus_prefix}_{args.sample}_<NNNNN> (unique, genomic order).",
+        "",
+        "Coordinate convention:",
+        "  pipeline positions are 0-based BED decision points; GenBank/GFF",
+        "  features are 1-based inclusive. A plus-strand transcript [tss,tts)",
+        "  is written (tss+1)..(tts); minus-strand [tts,tss) is written",
+        "  complement(tts+1)..(tss). Terminator windows are centred on the TTS",
+        f"  decision point (--terminator-window {args.term_window} bp) for browser",
+        "  display only.",
+        "",
+        "Evidence: every feature's /note carries the weight of evidence joined",
+        "  in by transcripts.py (TSS enrichment ratio/label/abundance/rank,",
+        "  TTS drop/status/RPM/rank, spanning and one-end read counts). Lack of",
+        "  spanning reads is never treated as evidence against a transcript.",
+        "",
+        "Generated files:",
+        f"  {args.sample}_annotated.gbff   annotated GenBank (authoritative)",
+        f"  {args.sample}_annotation.gff   combined GFF3 "
+        + ("(RefSeq + cappable-seq tracks)" if have_ref
+           else "(predictions only -- reference GFF not found)"),
+        f"  {args.sample}_genome.fna       genome FASTA",
+        f"  {args.sample}.tbl              table2asn feature table",
+        "",
+        "NCBI submission checklist:",
+        "  1. Review the annotated .gbff (locus_tags, evidence in /note).",
+        "  2. Validate/convert with table2asn, e.g.:",
+        f"       table2asn -l {args.sample}.tbl -N new -t '' \\",
+        f"          -f '{rec.id}' {args.sample}_genome.fna",
+        "     (table2asn can also read the annotated .gbff directly.)",
+        "  3. Submit the resulting .sqn/.ptn via the NCBI Submitter portal.",
+        "",
+        "Caveats:",
+        "  * Predicted (tss_only) transcripts have a 3' extent of "
+        f"--predicted-length ({args.predicted_length} bp); their true terminators",
+        "    were not observed by spanning reads.",
+        "  * Alternative terminators are real observations kept as separate",
+        "    regulatory features, not merged into the transcript.",
+        f"  * The .tbl omits {skipped_compound} compound (join) CDS features "
+        "that are preserved in the .gbff;",
+        "    prefer the .gbff (or table2asn -i on it) if those must round-trip.",
+    ]
+    out_path.write_text("\n".join(lines) + "\n")
+
+
+# --- input auto-discovery ---------------------------------------------------
+
+def default_gbk(sample: str) -> Path:
+    """Auto-discover the reference GenBank flatfile for a sample."""
+    gd = REPO / "input" / "genome_data"
+    cands = sorted(glob.glob(str(gd / "*.gbff")) + glob.glob(str(gd / "*.gb")))
+    if not cands:
+        sys.exit(f"ERROR: no GenBank flatfile found in {gd}/\n"
+                 f"hint: place the reference .gbff/.gb there or pass --gbk")
+    if len(cands) > 1:
+        sys.exit("ERROR: multiple GenBank flatfiles found; pass --gbk:\n  " +
+                 "\n  ".join(cands))
+    return Path(cands[0])
+
+
+def default_ref_gff():
+    """Auto-discover the official RefSeq GFF (combined-GFF reference track)."""
+    gd = REPO / "input" / "genome_data"
+    cands = sorted(glob.glob(str(gd / "ncbi_dataset" / "data" / "*" /
+                                    "genomic.gff")))
+    if not cands:
+        cands = sorted(glob.glob(str(gd / "**" / "genomic.gff"),
+                                 recursive=True))
+    return Path(cands[0]) if cands else None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sample", required=True, help="sample name "
+                    "(e.g. R7A); drives auto-derived input/output paths")
+    ap.add_argument("--id", default=None,
+                    help="sample ID (default: --sample)")
+    ap.add_argument("--results", default=str(REPO / "results"),
+                    help="results directory (default: <repo>/results)")
+    ap.add_argument("--outdir", default=None,
+                    help="output directory (default: <results>/annotation/"
+                         "<sample>/<id>)")
+    ap.add_argument("--gbk", default=None,
+                    help="reference GenBank flatfile (default: auto-discover "
+                         "input/genome_data/*.gbff|*.gb)")
+    ap.add_argument("--tx", default=None,
+                    help="transcripts CSV (default: <results>/transcripts/"
+                         "<sample>/<id>/transcripts_<sample>_<id>.csv)")
+    ap.add_argument("--tss-evidence", dest="tss_evidence", default=None,
+                    help="TSS evidence CSV for the abundance grade (default: "
+                         "auto-derived; optional)")
+    ap.add_argument("--tts-evidence", dest="tts_evidence", default=None,
+                    help="TTS evidence CSV for terminator abundance (default: "
+                         "auto-derived; optional)")
+    ap.add_argument("--ref-gff", dest="ref_gff", default=None,
+                    help="official RefSeq GFF for the combined track "
+                         "(default: auto-discover input/genome_data/ncbi_"
+                         "dataset/**/genomic.gff; optional)")
+    ap.add_argument("--tx-key", dest="tx_key", default=TX_KEY,
+                    help=f"NCBI feature key for transcripts (default: {TX_KEY})")
+    ap.add_argument("--locus-prefix", dest="locus_prefix", default="cappable",
+                    help="locus_tag prefix (default: cappable -> "
+                         "cappable_<sample>_<NNNNN>)")
+    ap.add_argument("--predicted-length", dest="predicted_length", type=int,
+                    default=DEFAULT_PRED_LEN,
+                    help="3' extent (bp) of predicted tss_only transcripts "
+                         f"(default: {DEFAULT_PRED_LEN})")
+    ap.add_argument("--terminator-window", dest="term_window", type=int,
+                    default=DEFAULT_TERM_WINDOW,
+                    help="display window (bp) for terminator features "
+                         f"(default: {DEFAULT_TERM_WINDOW})")
+    ap.add_argument("--only-observed", dest="only_observed", action="store_true",
+                    help="annotate only fully-linked (observed) transcripts and "
+                         "their terminators; skip predicted tss_only / unlinked "
+                         "tts_only features")
+    args = ap.parse_args()
+
+    sample = args.sample
+    ident = args.id or sample
+    res = Path(args.results)
+    outdir = (Path(args.outdir) if args.outdir
+              else _ann_dir(res, sample, ident))
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    # --- inputs -------------------------------------------------------------
+    gbk = Path(args.gbk) if args.gbk else default_gbk(sample)
+    if not gbk.exists():
+        sys.exit(f"ERROR: missing GenBank flatfile {gbk}")
+    tx_csv = (Path(args.tx) if args.tx else
+              _tx_dir(res, sample, ident) / f"transcripts_{sample}_{ident}.csv")
+    if not tx_csv.exists():
+        sys.exit(f"ERROR: missing transcripts CSV {tx_csv}\n"
+                 f"hint: run transcripts.py first (it writes the table this "
+                 f"tool consumes)")
+
+    rec = next(SeqIO.parse(gbk, "genbank"))
+    n_existing = len(rec.features)
+    genome_len = len(rec.seq)
+    rows = load_csv(tx_csv)
+
+    tss_csv = (Path(args.tss_evidence) if args.tss_evidence else
+               _tss_dir(res, sample, ident) /
+               f"tss_evidence_{sample}_{ident}.csv")
+    tts_csv = (Path(args.tts_evidence) if args.tts_evidence else
+               _tts_dir(res, sample, ident) /
+               f"tts_evidence_{sample}_{ident}.csv")
+    tss_ev = index_by_pos(load_csv(tss_csv)) if tss_csv.exists() else {}
+    tts_ev = index_by_pos(load_csv(tts_csv)) if tts_csv.exists() else {}
+    if not tss_ev:
+        print(f"[ann] note: TSS evidence table not found ({tss_csv.name}); "
+              f"abundance grade omitted from transcript notes")
+
+    print(f"[ann] record {rec.id}: {n_existing:,} existing features, "
+          f"{genome_len:,} bp; {len(rows)} transcript rows")
+
+    # --- build + tag predictions -------------------------------------------
+    preds = build_predictions(rows, tss_ev, tts_ev, args, genome_len)
+    assign_locus_tags(preds, args.locus_prefix, sample)
+    counts = defaultdict(int)
+    for p in preds:
+        if p["is_term"]:
+            counts["term_alt" if "alternative" in p["note"] else "term_no_tss"] += 1
+        elif p["linkage"] == "observed":
+            counts["tx_observed"] += 1
+        else:
+            counts["tx_pred"] += 1
+    print(f"[ann] predictions: {counts['tx_observed']} observed transcripts, "
+          f"{counts['tx_pred']} predicted (tss_only), "
+          f"{counts['term_alt']} alt terminators, "
+          f"{counts['term_no_tss']} unlinked terminators -> {len(preds)} features")
+
+    # --- write outputs ------------------------------------------------------
+    add_features_to_record(rec, preds, args.tx_key)
+    gbk_out = outdir / f"{sample}_annotated.gbff"
+    with open(gbk_out, "w") as fh:
+        SeqIO.write(rec, fh, "genbank")
+
+    ref_gff = Path(args.ref_gff) if args.ref_gff else default_ref_gff()
+    gff_out = outdir / f"{sample}_annotation.gff"
+    have_ref = write_combined_gff(ref_gff, preds, rec, gff_out)
+    if not have_ref:
+        print(f"[ann] WARNING: no reference GFF found; {gff_out.name} has "
+              f"predictions only")
+
+    fna_out = outdir / f"{sample}_genome.fna"
+    write_fna(rec, fna_out)
+
+    tbl_out = outdir / f"{sample}.tbl"
+    skipped = write_tbl(rec, tbl_out)
+    if skipped:
+        print(f"[ann] WARNING: .tbl skips {skipped} compound (join) features "
+              f"(preserved in the .gbff)")
+
+    inputs = [("GenBank", gbk), ("transcripts", tx_csv),
+              ("TSS evidence", tss_csv if tss_ev else "n/a"),
+              ("TTS evidence", tts_csv if tts_ev else "n/a"),
+              ("RefSeq GFF", ref_gff if have_ref else "n/a")]
+    notes_out = outdir / f"{sample}_submission_notes.txt"
+    write_notes(notes_out, rec, preds, args, counts, skipped, inputs, have_ref)
+
+    print(f"[ann] wrote: {gbk_out.name}, {gff_out.name}, {fna_out.name}, "
+          f"{tbl_out.name}, {notes_out.name} -> {outdir}")
+    print(f"[ann] total features after annotation: {len(rec.features):,} "
+          f"({n_existing:,} existing + {len(preds)} new)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
