@@ -352,8 +352,9 @@ table (the self-contained evidence join) and adds **no new calling logic**.
 ```bash
 pixi run python annotate.py --sample R7A --id R7A
 # optional: --gbk F --tx F --tss-evidence F --tts-evidence F --ref-gff F
-#           --tx-key ncRNA --locus-prefix cappable --predicted-length 1000
-#           --terminator-window 25 --only-observed
+#           --coding-key mRNA --noncoding-key ncRNA --locus-prefix cappable
+#           --predicted-length 1000 --terminator-window 25 --only-observed
+#           --tx-key KEY   (pin ALL transcripts to one key, disable the split)
 ```
 
 **Inputs.** The reference GenBank flatfile (auto-discovered from
@@ -367,7 +368,7 @@ the `/note` fields (abundance grades); the official RefSeq GFF
 
 - observed rows are grouped by their TSS; the terminator with the most
   spanning reads is the *top hit* and becomes the transcript's 3′ end
-  (`ncRNA` feature, TSS→top-hit TTS);
+  (transcript feature, TSS→top-hit TTS);
 - the remaining observed terminators for the same TSS are **alternative
   termination sites**: each becomes its own `regulatory` feature with
   `/regulatory_class="terminator"` (the NCBI-valid key since the standalone
@@ -381,12 +382,22 @@ the `/note` fields (abundance grades); the official RefSeq GFF
 - `tts_only` rows become unlinked terminator annotations;
 - `--only-observed` restricts the output to fully-linked transcripts.
 
+**Coding vs non-coding.** A transcript that overlaps a protein-coding
+sequence (CDS) on the **same strand** contains coding sequence and is
+annotated as an **`mRNA`**; transcripts with no coding overlap are annotated
+as **`ncRNA`** (opposite-strand overlap is antisense, not "containing" the
+CDS, and stays `ncRNA`). No gene wrapper is added — many of these RNAs are
+non-coding. The keys are configurable (`--coding-key` / `--noncoding-key`),
+and `--tx-key KEY` pins every transcript to a single key if you prefer not to
+split.
+
 Every feature's `/note` (GenBank) / `note` + `Name` (GFF) carries the full
 weight of evidence joined in by stage 5: TSS enrichment label, ratio,
 abundance grade and rank; TTS drop, status, RPM and rank; spanning and
 one-end read counts. Locus tags are `cappable_<sample>_<NNNNN>` in genomic
 order (collision-free against RefSeq `RS#####` tags; `--locus-prefix`
-overrides).
+overrides). New features are **interleaved by genomic position** (source
+feature first), not appended at the end of the record.
 
 **Coordinates.** Pipeline positions are 0-based BED decision points;
 GenBank/GFF features are 1-based inclusive. A plus-strand transcript
@@ -399,17 +410,18 @@ clamped to the molecule.
 
 | file | contents |
 |---|---|
-| `<sample>_annotated.gbff` | reference GenBank + new `ncRNA`/`regulatory` features (all pre-existing features kept) — the authoritative artifact |
+| `<sample>_annotated.gb` | reference GenBank + new `mRNA`/`ncRNA`/`regulatory` features (all pre-existing features kept, interleaved by position) — the authoritative artifact |
 | `<sample>_annotation.gff` | combined GFF3: official RefSeq track (`source=RefSeq` / `Protein Homology`) + predictions (`source=cappable-seq`) — two toggleable IGV tracks (GFF3 has no native track directive; filter by `source`) |
 | `<sample>_genome.fna` | genome FASTA for submission |
-| `<sample>.tbl` | table2asn feature table (best effort; compound `join()` CDS are skipped with a warning — they are preserved in the `.gbff`) |
+| `<sample>.tbl` | table2asn feature table (best effort; compound `join()` CDS are skipped with a warning — they are preserved in the `.gb`) |
 | `<sample>_submission_notes.txt` | what was added, evidence summary, NCBI submission checklist |
 
 On the R7A validation data: 12,678 reference features + **3,198 new
 features** = 15,876 (756 observed transcripts from 1,575 linked rows, 2,119
 predicted `tss_only` transcripts, 317 alternative terminators after
-de-duplication, 6 unlinked terminators). The annotated record round-trips
-through BioPython with all coordinates and qualifiers intact.
+de-duplication, 6 unlinked terminators). The 2,875 transcripts split into
+**2,290 `mRNA`** (coding overlap) and **585 `ncRNA`**. The annotated record
+round-trips through BioPython with all coordinates and qualifiers intact.
 
 ## CLI
 
@@ -446,8 +458,9 @@ python transcripts.py --sample S [--id I] [--results DIR]
 
 python annotate.py --sample S [--id I] [--results DIR]
   [--gbk F] [--tx F] [--tss-evidence F] [--tts-evidence F] [--ref-gff F]
-  [--outdir DIR] [--tx-key ncRNA] [--locus-prefix cappable]
-  [--predicted-length 1000] [--terminator-window 25] [--only-observed]
+  [--outdir DIR] [--coding-key mRNA] [--noncoding-key ncRNA] [--tx-key KEY]
+  [--locus-prefix cappable] [--predicted-length 1000]
+  [--terminator-window 25] [--only-observed]
 ```
 
 ## Deviations from upstream (deliberate)

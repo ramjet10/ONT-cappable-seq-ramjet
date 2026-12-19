@@ -33,13 +33,24 @@ Transcript representation (one transcript per TSS):
     annotations. Nothing is dropped by default; --only-observed restricts the
     output to fully-linked transcripts.
 
+Transcript feature key (coding vs non-coding): a transcript that overlaps a
+protein-coding sequence (CDS) on the SAME strand contains coding sequence and
+is annotated as an mRNA; transcripts with no coding overlap are annotated as
+ncRNA. No gene wrapper is added (many of these RNAs are non-coding). Override
+the split with --coding-key / --noncoding-key, or pin every transcript to one
+key with --tx-key.
+
+Feature order: the annotated record keeps every pre-existing feature and
+interleaves the new ones by genomic position (source first), not appended at
+the end.
+
 Spanning reads only ever ADD evidence. Coordinates: pipeline positions are
 0-based BED decision points; GenBank/GFF features are 1-based inclusive, so a
 plus-strand transcript spanning [tss, tts) is written (tss+1)..(tts) and a
 minus-strand transcript spanning [tts, tss) is written complement(tts+1)..(tss).
 
 Outputs (results/annotation/<sample>/<ident>/):
-  * <sample>_annotated.gbff      -- reference GenBank + new ncRNA / regulatory
+  * <sample>_annotated.gb        -- reference GenBank + new mRNA/ncRNA / regulatory
                                     features (all pre-existing features kept)
   * <sample>_annotation.gff      -- combined GFF3: official RefSeq track
                                     (source=RefSeq) + predictions (source=
@@ -73,7 +84,9 @@ from paths import (annotation_dir as _ann_dir,  # noqa: E402
                    tx_dir as _tx_dir)
 
 # --- feature keys / naming defaults (see README "Genome annotation") --------
-TX_KEY = "ncRNA"                 # transcript feature key (--tx-key)
+CODING_KEY = "mRNA"              # transcript overlapping a same-strand CDS
+NONCODING_KEY = "ncRNA"          # transcript with no coding overlap
+TX_KEY = None                    # --tx-key: pin ALL transcripts to one key
 TERM_KEY = "regulatory"          # terminators: regulatory + class=terminator
 TERM_CLASS = "terminator"        # /regulatory_class value
 PRED_SOURCE = "cappable-seq"     # GFF source column for predicted features
@@ -310,19 +323,94 @@ def assign_locus_tags(preds: list[dict], prefix: str, sample: str) -> None:
         p["locus_tag"] = f"{prefix}_{sample}_{i:05d}"
 
 
+# --- coding / non-coding classification ------------------------------------
+# A transcript that overlaps a protein-coding sequence on the SAME strand
+# contains coding sequence and is annotated as an mRNA; the rest are ncRNA.
+# (Opposite-strand overlap is antisense, not "containing" the CDS.)
+
+def _loc_bounds(loc):
+    """(start, end) 0-based for a location, including compound (join) ones."""
+    try:
+        return int(loc.start), int(loc.end)
+    except (AttributeError, TypeError, ValueError):
+        parts = list(loc.parts)
+        return (min(int(p.start) for p in parts),
+                max(int(p.end) for p in parts))
+
+
+def collect_cds_intervals(rec) -> dict:
+    """{strand(+/-1): [(start, end), ...]} of CDS features, 0-based."""
+    cds: dict = {1: [], -1: []}
+    for f in rec.features:
+        if f.type != "CDS":
+            continue
+        s, e = _loc_bounds(f.location)
+        strand = f.location.strand
+        if strand == 1:
+            cds[1].append((s, e))
+        elif strand == -1:
+            cds[-1].append((s, e))
+    return cds
+
+
+def overlaps_cds(start: int, end: int, strand: int, cds: dict) -> bool:
+    """True if [start, end) 0-based overlaps any same-strand CDS by >=1 bp."""
+    for cs, ce in cds.get(strand, ()):
+        if cs < end and start < ce:
+            return True
+    return False
+
+
+def classify_transcripts(preds: list[dict], cds: dict,
+                         coding_key: str = "mRNA",
+                         noncoding_key: str = "ncRNA",
+                         force_key: str = None) -> None:
+    """Set p["type"] (and p["coding"]) for every prediction (in place).
+
+    force_key (e.g. --tx-key) pins every transcript to one key and disables
+    the coding/non-coding split.
+    """
+    for p in preds:
+        if p["is_term"]:
+            p["type"] = TERM_KEY
+            p["coding"] = None
+        elif force_key:
+            p["type"] = force_key
+            p["coding"] = None
+        else:
+            ov = overlaps_cds(p["start_0"], p["end_0"], p["loc"].strand, cds)
+            p["coding"] = ov
+            p["type"] = coding_key if ov else noncoding_key
+
+
 # --- output writers ---------------------------------------------------------
 
-def add_features_to_record(rec, preds: list[dict], tx_key: str) -> None:
-    """Attach the predicted features to the GenBank record (in place)."""
+def add_features_to_record(rec, preds: list[dict]) -> None:
+    """Attach the predicted features to the GenBank record (in place).
+
+    Each prediction must already carry p["type"] (see classify_transcripts).
+    """
     for p in preds:
-        ftype = TERM_KEY if p["is_term"] else tx_key
-        feat = SeqFeature(p["loc"], type=ftype, qualifiers={
+        feat = SeqFeature(p["loc"], type=p["type"], qualifiers={
             "locus_tag": [p["locus_tag"]],
             "note": [p["note"]],
         })
         if p["is_term"]:
             feat.qualifiers["regulatory_class"] = [TERM_CLASS]
         rec.features.append(feat)
+
+
+def sort_features_by_position(rec) -> None:
+    """Reorder rec.features by genomic position (source stays first).
+
+    Stable sort: features sharing a start keep their relative order, so the
+    reference record's existing conventions are preserved and the newly
+    appended predictions are interleaved in location order.
+    """
+    source = [f for f in rec.features if f.type == "source"]
+    rest = [f for f in rec.features if f.type != "source"]
+    rest.sort(key=lambda f: _loc_bounds(f.location)[0])
+    rec.features = source + rest
 
 
 def write_combined_gff(ref_gff, preds, rec, out_path) -> bool:
@@ -342,7 +430,7 @@ def write_combined_gff(ref_gff, preds, rec, out_path) -> bool:
         start1 = p["loc"].start + 1            # 0-based -> 1-based inclusive
         end1 = p["loc"].end                    # 0-based excl == 1-based incl
         strand = "+" if p["loc"].strand == 1 else "-"
-        ftype = TERM_KEY if p["is_term"] else TX_KEY
+        ftype = p["type"]
         attrs = [f"ID={p['locus_tag']}",
                  f"Name={gff_escape(p['name'])}",
                  f"locus_tag={p['locus_tag']}",
@@ -413,15 +501,26 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         f"  terminators (no linked TSS, tts_only): {counts.get('term_no_tss', 0)}",
         f"  total new features: {len(preds)}",
         "",
+        "Transcript feature keys (one transcript per TSS; the top-hit",
+        "terminator, most spanning reads, is the 3' end):",
+        f"  '{args.coding_key}'  : {counts.get(args.coding_key, 0)} transcripts "
+        "overlap a same-strand CDS (contain coding sequence)",
+        f"  '{args.noncoding_key}': {counts.get(args.noncoding_key, 0)} transcripts "
+        "with no coding overlap (non-coding)",
+        (f"  (pinned: --tx-key '{args.tx_key}' overrides the split)"
+         if args.tx_key else ""),
+        "",
         "Feature representation:",
-        f"  transcripts  -> '{args.tx_key}' features (one per TSS; the top-hit",
-        "                   terminator, most spanning reads, is the 3' end)",
+        f"  transcripts  -> '{args.coding_key}' / '{args.noncoding_key}' by coding",
+        "                   overlap (see above); no gene wrapper is added.",
         f"  terminators  -> '{TERM_KEY}' /regulatory_class=\"{TERM_CLASS}\";",
         "                   non-top-hit and unlinked terminators carry their",
         "                   evidence values (drop / spanning reads / RPM / rank)",
         "                   in the feature name and /note.",
         "  locus_tags    -> "
         f"{args.locus_prefix}_{args.sample}_<NNNNN> (unique, genomic order).",
+        "  feature order -> features are interleaved by genomic position",
+        "                   (source first), not appended at the end.",
         "",
         "Coordinate convention:",
         "  pipeline positions are 0-based BED decision points; GenBank/GFF",
@@ -437,7 +536,7 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         "  spanning reads is never treated as evidence against a transcript.",
         "",
         "Generated files:",
-        f"  {args.sample}_annotated.gbff   annotated GenBank (authoritative)",
+        f"  {args.sample}_annotated.gb     annotated GenBank (authoritative)",
         f"  {args.sample}_annotation.gff   combined GFF3 "
         + ("(RefSeq + cappable-seq tracks)" if have_ref
            else "(predictions only -- reference GFF not found)"),
@@ -445,11 +544,11 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         f"  {args.sample}.tbl              table2asn feature table",
         "",
         "NCBI submission checklist:",
-        "  1. Review the annotated .gbff (locus_tags, evidence in /note).",
+        "  1. Review the annotated .gb (locus_tags, evidence in /note).",
         "  2. Validate/convert with table2asn, e.g.:",
         f"       table2asn -l {args.sample}.tbl -N new -t '' \\",
         f"          -f '{rec.id}' {args.sample}_genome.fna",
-        "     (table2asn can also read the annotated .gbff directly.)",
+        "     (table2asn can also read the annotated .gb directly.)",
         "  3. Submit the resulting .sqn/.ptn via the NCBI Submitter portal.",
         "",
         "Caveats:",
@@ -459,8 +558,8 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         "  * Alternative terminators are real observations kept as separate",
         "    regulatory features, not merged into the transcript.",
         f"  * The .tbl omits {skipped_compound} compound (join) CDS features "
-        "that are preserved in the .gbff;",
-        "    prefer the .gbff (or table2asn -i on it) if those must round-trip.",
+        "that are preserved in the .gb;",
+        "    prefer the .gb (or table2asn -i on it) if those must round-trip.",
     ]
     out_path.write_text("\n".join(lines) + "\n")
 
@@ -520,8 +619,16 @@ def main() -> int:
                     help="official RefSeq GFF for the combined track "
                          "(default: auto-discover input/genome_data/ncbi_"
                          "dataset/**/genomic.gff; optional)")
+    ap.add_argument("--coding-key", dest="coding_key", default=CODING_KEY,
+                    help=f"feature key for transcripts that overlap a same-"
+                         f"strand CDS (default: {CODING_KEY})")
+    ap.add_argument("--noncoding-key", dest="noncoding_key",
+                    default=NONCODING_KEY,
+                    help=f"feature key for transcripts with no coding overlap "
+                         f"(default: {NONCODING_KEY})")
     ap.add_argument("--tx-key", dest="tx_key", default=TX_KEY,
-                    help=f"NCBI feature key for transcripts (default: {TX_KEY})")
+                    help="pin ALL transcripts to this one feature key, "
+                         "disabling the mRNA/ncRNA split (default: auto)")
     ap.add_argument("--locus-prefix", dest="locus_prefix", default="cappable",
                     help="locus_tag prefix (default: cappable -> "
                          "cappable_<sample>_<NNNNN>)")
@@ -577,25 +684,32 @@ def main() -> int:
     print(f"[ann] record {rec.id}: {n_existing:,} existing features, "
           f"{genome_len:,} bp; {len(rows)} transcript rows")
 
-    # --- build + tag predictions -------------------------------------------
+    # --- build + tag + classify predictions --------------------------------
     preds = build_predictions(rows, tss_ev, tts_ev, args, genome_len)
     assign_locus_tags(preds, args.locus_prefix, sample)
+    cds = collect_cds_intervals(rec)
+    classify_transcripts(preds, cds, coding_key=args.coding_key,
+                         noncoding_key=args.noncoding_key, force_key=args.tx_key)
     counts = defaultdict(int)
     for p in preds:
         if p["is_term"]:
             counts["term_alt" if "alternative" in p["note"] else "term_no_tss"] += 1
-        elif p["linkage"] == "observed":
-            counts["tx_observed"] += 1
         else:
-            counts["tx_pred"] += 1
+            counts[p["type"]] += 1
+            counts["tx_observed" if p["linkage"] == "observed" else "tx_pred"] += 1
     print(f"[ann] predictions: {counts['tx_observed']} observed transcripts, "
           f"{counts['tx_pred']} predicted (tss_only), "
           f"{counts['term_alt']} alt terminators, "
           f"{counts['term_no_tss']} unlinked terminators -> {len(preds)} features")
+    if not args.tx_key:
+        print(f"[ann] transcript keys: {counts.get(args.coding_key, 0)} "
+              f"'{args.coding_key}' (coding overlap) / "
+              f"{counts.get(args.noncoding_key, 0)} '{args.noncoding_key}'")
 
     # --- write outputs ------------------------------------------------------
-    add_features_to_record(rec, preds, args.tx_key)
-    gbk_out = outdir / f"{sample}_annotated.gbff"
+    add_features_to_record(rec, preds)
+    sort_features_by_position(rec)
+    gbk_out = outdir / f"{sample}_annotated.gb"
     with open(gbk_out, "w") as fh:
         SeqIO.write(rec, fh, "genbank")
 
@@ -613,7 +727,7 @@ def main() -> int:
     skipped = write_tbl(rec, tbl_out)
     if skipped:
         print(f"[ann] WARNING: .tbl skips {skipped} compound (join) features "
-              f"(preserved in the .gbff)")
+              f"(preserved in the .gb)")
 
     inputs = [("GenBank", gbk), ("transcripts", tx_csv),
               ("TSS evidence", tss_csv if tss_ev else "n/a"),

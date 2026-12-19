@@ -221,6 +221,75 @@ def test_locus_tags_unique_and_ordered():
     assert tags[1] == "cappable_S1_00002"
 
 
+# --- coding / non-coding classification -----------------------------------
+
+def test_classify_mrna_vs_ncrna():
+    # transcript at [100,200) plus-strand; CDS at [150,300) plus-strand ->
+    # same-strand overlap -> mRNA. A second transcript at [400,500) has no
+    # CDS overlap -> ncRNA.
+    rows = [tx_row(100, 200, spanning="5"), tx_row(400, 500, spanning="3")]
+    preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
+    annotate.assign_locus_tags(preds, "cap", "S1")
+    cds = {1: [(150, 300)], -1: []}
+    annotate.classify_transcripts(preds, cds)
+    by_start = {p["start_0"]: p for p in preds}
+    assert by_start[100]["type"] == "mRNA" and by_start[100]["coding"] is True
+    assert by_start[400]["type"] == "ncRNA" and by_start[400]["coding"] is False
+
+
+def test_classify_opposite_strand_is_ncrna():
+    # plus-strand transcript overlapping a MINUS-strand CDS is antisense,
+    # not "containing" the CDS -> stays ncRNA.
+    rows = [tx_row(100, 200, spanning="5")]
+    preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
+    annotate.assign_locus_tags(preds, "cap", "S1")
+    cds = {1: [], -1: [(150, 300)]}
+    annotate.classify_transcripts(preds, cds)
+    assert preds[0]["type"] == "ncRNA" and preds[0]["coding"] is False
+
+
+def test_classify_custom_keys_and_force():
+    rows = [tx_row(100, 200, spanning="5")]
+    preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
+    annotate.assign_locus_tags(preds, "cap", "S1")
+    cds = {1: [(150, 300)], -1: []}
+    annotate.classify_transcripts(preds, cds, coding_key="protein_coding",
+                                  noncoding_key="lncRNA")
+    assert preds[0]["type"] == "protein_coding"
+    # force_key pins everything to one key, ignoring the split
+    preds2 = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
+    annotate.assign_locus_tags(preds2, "cap", "S1")
+    annotate.classify_transcripts(preds2, cds, force_key="ncRNA")
+    assert preds2[0]["type"] == "ncRNA" and preds2[0]["coding"] is None
+
+
+def test_classify_terminator_keeps_regulatory():
+    rows = [tx_row(None, 400, linkage="tts_only", spanning="0")]
+    preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
+    annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {1: [(0, 1000)], -1: []})
+    assert preds[0]["is_term"] and preds[0]["type"] == "regulatory"
+
+
+# --- feature ordering ------------------------------------------------------
+
+def test_sort_features_by_position_interleaves():
+    from Bio.SeqFeature import SeqFeature
+    rec = make_record(1000)
+    rec.features = [
+        SeqFeature(FeatureLocation(0, 1000, strand=1), type="source"),
+        SeqFeature(FeatureLocation(500, 600, strand=1), type="gene"),
+        SeqFeature(FeatureLocation(900, 950, strand=1), type="gene"),
+        SeqFeature(FeatureLocation(100, 200, strand=1), type="ncRNA"),  # new
+        SeqFeature(FeatureLocation(700, 800, strand=1), type="mRNA"),   # new
+    ]
+    annotate.sort_features_by_position(rec)
+    types = [f.type for f in rec.features]
+    assert types[0] == "source"                       # source stays first
+    # interleaved by genomic start: 100 ncRNA, 500 gene, 700 mRNA, 900 gene
+    assert types[1:] == ["ncRNA", "gene", "mRNA", "gene"]
+
+
 # --- GenBank attachment + round-trip --------------------------------------
 
 def test_add_features_types_and_qualifiers():
@@ -228,8 +297,9 @@ def test_add_features_types_and_qualifiers():
             tx_row(None, 400, linkage="tts_only", spanning="0")]
     preds = annotate.build_predictions(rows, {}, {}, make_args(), 10_000)
     annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {})          # no CDS -> all ncRNA
     rec = make_record(1000)
-    annotate.add_features_to_record(rec, preds, "ncRNA")
+    annotate.add_features_to_record(rec, preds)
     tx = [f for f in rec.features if f.type == "ncRNA"]
     term = [f for f in rec.features if f.type == "regulatory"]
     assert len(tx) == 1 and len(term) == 1
@@ -242,8 +312,9 @@ def test_gbk_roundtrip_coordinates():
     rows = [tx_row(100, 200, spanning="5")]
     preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
     annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {})          # no CDS -> all ncRNA
     rec = make_record(1000)
-    annotate.add_features_to_record(rec, preds, "ncRNA")
+    annotate.add_features_to_record(rec, preds)
     buf = io.StringIO()
     SeqIO.write(rec, buf, "genbank")
     r2 = next(SeqIO.parse(io.StringIO(buf.getvalue()), "genbank"))
@@ -257,8 +328,9 @@ def test_gbk_roundtrip_minus_complement():
     rows = [tx_row(200, 100, strand="minus", spanning="5")]
     preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
     annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {})          # no CDS -> all ncRNA
     rec = make_record(1000)
-    annotate.add_features_to_record(rec, preds, "ncRNA")
+    annotate.add_features_to_record(rec, preds)
     buf = io.StringIO()
     SeqIO.write(rec, buf, "genbank")
     text = buf.getvalue()
@@ -274,6 +346,7 @@ def test_combined_gff_tracks():
     rows = [tx_row(100, 200, spanning="5")]
     preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
     annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {})          # no CDS -> all ncRNA
     rec = make_record(1000)
     ref = REPO / "tests" / "_tmp_ref.gff"
     ref.write_text("##gff-version 3\n##sequence-region TEST.1 1 1000\n"
@@ -299,6 +372,7 @@ def test_combined_gff_no_reference():
     rows = [tx_row(None, 400, linkage="tts_only", spanning="0")]
     preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
     annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {})
     rec = make_record(1000)
     out = REPO / "tests" / "_tmp_out2.gff"
     try:
