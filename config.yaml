@@ -1,0 +1,50 @@
+# ONT cappable-seq pipeline configuration
+#
+# Schema follows the upstream LoGT-KULeuven/ONT-cappable-seq config, plus a
+# `threads` option for tool-level parallelism. Edit the paths / sample name
+# between runs; `ID` is a group/replicate label embedded in every output
+# filename (useful when several runs share a results/ directory).
+
+Sample name: R7A
+fasta file: input/genome_data/R7A.fasta
+enriched fastq: input/fastq_data/R7A_enrich_notrim_sup.fastq
+control fastq: input/fastq_data/R7A_control_notrim_sup.fastq
+ID: R7A
+
+# Threads for individual tools (minimap2 -t, cutadapt -j, samtools sort -@).
+# Pipeline steps run in parallel on top of this (see `--jobs`).
+threads: 16
+
+# Kept for upstream schema compatibility (not used by any rule).
+termseq alpha: 0.001
+
+# Peak clustering parameters (per transcript-boundary type)
+cluster width:
+  TSS: 15
+  TTS: 30
+
+minimum coverage:
+  enriched:
+    TSS: 25
+    TTS: 25
+  control:
+    TSS: 2
+    TTS: 5
+
+# Max distance (bp) between an enriched and a control peak that still counts
+# as "the same" peak during TSS overlap matching.
+peak alignment error: 2
+
+# Enrichment-ratio threshold for calling a TSS (enriched RPM / control RPM).
+TSS Threshold: 1
+# Minimum coverage-drop fraction (1 - downstream/upstream) for calling a TTS.
+TTS threshold: 0.20
+
+# Sequences extracted around each boundary (bedtools getfasta windows).
+TSS sequence extraction:
+  upstream: 40
+  downstream: 0
+
+TTS sequence extraction:
+  upstream: 30
+  downstream: 30

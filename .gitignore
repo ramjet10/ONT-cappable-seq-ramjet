@@ -1,0 +1,13 @@
+# Pipeline outputs / state
+results/
+
+# Large input data -- never commit reads or genomes
+input/fastq_data/
+input/genome_data/
+
+# pixi environment + lock cache
+.pixi/
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,38 @@
+# SMOKE-TEST config -- subset of reads, lowered coverage minimums so the
+# whole chain (peaks -> TSS/TTS) actually fires on sparse data.
+# Not for real analysis; real run uses ../config.yaml.
+
+Sample name: R7A
+fasta file: input/genome_data/R7A.fasta
+enriched fastq: /tmp/opencode/smoke/R7A_enrich_subset.fastq
+control fastq: /tmp/opencode/smoke/R7A_control_subset.fastq
+ID: SMOKE
+
+threads: 8
+
+termseq alpha: 0.001
+
+cluster width:
+  TSS: 15
+  TTS: 30
+
+minimum coverage:
+  enriched:
+    TSS: 2
+    TTS: 2
+  control:
+    TSS: 1
+    TTS: 1
+
+peak alignment error: 2
+
+TSS Threshold: 1
+TTS threshold: 0.20
+
+TSS sequence extraction:
+  upstream: 40
+  downstream: 0
+
+TTS sequence extraction:
+  upstream: 30
+  downstream: 30
