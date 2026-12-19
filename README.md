@@ -85,12 +85,23 @@ Outputs land in `results/` (mirroring upstream's layout); per-step logs in
 ## Resume & failure semantics
 
 A step is skipped only if its state file says *ok*, the command hash
-(config/threads/helper scripts included) is unchanged, all outputs exist,
-and no input is newer than the oldest output. Interrupted runs leave no
-state file, so partial outputs are always regenerated; failed steps have
-their partial outputs deleted and are retried `--retries` times (default 1)
-before the run stops. Kill the run at any time and re-run the same command
-to resume.
+(command line, input/output paths, helper scripts, and the config parameters
+the step consumes) is unchanged, all outputs exist, and no input is newer
+than the oldest output. Interrupted runs leave no state file, so partial
+outputs are always regenerated; failed steps have their partial outputs
+deleted and are retried `--retries` times (default 1) before the run stops.
+Kill the run at any time and re-run the same command to resume.
+
+### Re-tuning TSS/TTS without re-processing
+
+The annotation parameters (`TSS Threshold`, `peak alignment error`,
+`TSS sequence extraction`, `TTS threshold`, `TTS sequence extraction`) are
+part of the `tss`/`tts` step hashes. Edit them in `config.yaml` and run a
+plain `pixi run python pipeline.py run`: only the affected annotation step
+re-runs (seconds–minutes, from the existing clustered-peak CSVs); read
+prep, mapping and peak calling stay up-to-date. `--dry-run` shows exactly
+what would re-run. To force one step regardless, use
+`--force --only tss` (or `tts`).
 
 ## CLI
 

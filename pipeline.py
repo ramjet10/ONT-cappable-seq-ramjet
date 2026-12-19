@@ -100,6 +100,10 @@ class Step:
     command: str                # bash snippet (run with pipefail)
     scratch: Path | None = None  # intermediates dir (removed on success)
     hash_extra: list[Path] = dataclasses.field(default_factory=list)  # e.g. scripts
+    # Config parameters consumed at runtime by the step's scripts (not
+    # interpolated into `command`); hashing them means editing e.g. the TSS
+    # threshold in config.yaml automatically invalidates just this step.
+    param_hash: dict = dataclasses.field(default_factory=dict)
 
     def command_hash(self) -> str:
         h = hashlib.sha256()
@@ -108,6 +112,8 @@ class Step:
             h.update(str(p).encode())
         for p in self.hash_extra:
             h.update(hashlib.sha256(p.read_bytes()).digest())
+        h.update(json.dumps(self.param_hash, sort_keys=True,
+                            default=str).encode())
         return h.hexdigest()
 
     def state_file(self) -> Path:
@@ -297,6 +303,11 @@ def build_steps(cfg: dict, config_path: Path) -> list[Step]:
         inputs=list(clustered5.values()) + [fasta, fai],
         outputs=tss_outputs,
         hash_extra=[scripts / "tss_annotate.py"],
+        param_hash={
+            "peak alignment error": cfg["peak alignment error"],
+            "TSS Threshold": cfg["TSS Threshold"],
+            "TSS sequence extraction": cfg["TSS sequence extraction"],
+        },
         command=(
             f"mkdir -p {tss_dir}\n"
             f"python {scripts/'tss_annotate.py'} --config {config_path}"
@@ -324,6 +335,10 @@ def build_steps(cfg: dict, config_path: Path) -> list[Step]:
         ],
         outputs=tts_outputs,
         hash_extra=[scripts / "tts_annotate.py"],
+        param_hash={
+            "TTS threshold": cfg["TTS threshold"],
+            "TTS sequence extraction": cfg["TTS sequence extraction"],
+        },
         command=(
             f"mkdir -p {tts_dir}\n"
             f"python {scripts/'tts_annotate.py'} --config {config_path}"
