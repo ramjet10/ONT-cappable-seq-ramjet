@@ -2,9 +2,9 @@
 """Shared output-path conventions for the cappable-seq tools.
 
 Single source of truth for the directory/file layout produced by
-pipeline.py (read prep + mapping) and consumed by peaks.py, call_tss.py
-and call_tts.py. All helpers take a repo-root-anchored base and return
-paths; nothing here touches the filesystem.
+pipeline.py (read prep + mapping) and consumed by peaks.py, call_tss.py,
+call_tts.py and transcripts.py. All helpers take a repo-root-anchored base
+and return paths; nothing here touches the filesystem.
 """
 
 from __future__ import annotations
@@ -41,3 +41,7 @@ def tss_dir(results_dir: Path, sample: str, ident: str) -> Path:
 
 def tts_dir(results_dir: Path, sample: str, ident: str) -> Path:
     return results_dir / "transcript_boundaries" / f"TTS_{sample}" / f"TTS_{sample}_{ident}"
+
+
+def tx_dir(results_dir: Path, sample: str, ident: str) -> Path:
+    return results_dir / "transcripts" / sample / ident

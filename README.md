@@ -3,7 +3,7 @@
 Transcription-boundary (TSS/TTS) calling for Oxford Nanopore cappable-seq
 data, reimplemented from the Snakemake workflow
 [LoGT-KULeuven/ONT-cappable-seq](https://github.com/LoGT-KULeuven/ONT-cappable-seq)
-as **four standalone tools** with step-level resume, parallel execution and
+as **five standalone tools** with step-level resume, parallel execution and
 a **single pixi environment** (upstream needs three conda envs). Intended
 for local execution (no Slurm/cluster), one sample per run.
 
@@ -16,6 +16,7 @@ expensive upstream ones:
 | `peaks.py` | 2. peak calling | sorted BAMs | CLI flags |
 | `call_tss.py` | 3. TSS calling | 5′ peak CSVs | CLI flags |
 | `call_tts.py` | 4. TTS calling | 3′ peak CSVs + BAM | CLI flags |
+| `transcripts.py` | 5. transcript annotation | evidence tables + BAM | CLI flags |
 
 All code in this repository is original (no code is copied from upstream);
 the scientific methods are attributed in [ATTRIBUTION.md](ATTRIBUTION.md).
@@ -70,6 +71,7 @@ pixi run python readprepmap.py run --sample R7A \
 pixi run python peaks.py --sample R7A                         # stage 2
 pixi run python call_tss.py --sample R7A --id R7A             # stage 3: TSS
 pixi run python call_tts.py --sample R7A --id R7A             # stage 4: TTS
+pixi run python transcripts.py --sample R7A --id R7A          # stage 5: transcripts
 ```
 
 Input data layout (large files are gitignored):
@@ -167,6 +169,10 @@ re-processing anything upstream.
 4. **`call_tts.py`**: per-peak upstream/downstream coverage ratios + drop
    filtering + BEDs + FASTA, plus an all-peaks evidence table (see *TTS
    evidence table*).
+5. **`transcripts.py`**: pairs the TSS/TTS boundaries with the full-length
+   enriched reads that connect them and annotates the transcript repertoire
+   (see *Transcript annotation*). Pure consumer — no resume state, re-run
+   freely.
 
 Outputs land in `results/` (mirroring upstream's layout); per-step logs in
 `results/logs/`, resume state in `results/.pipeline_state/` (stages 1–2) and
@@ -182,9 +188,9 @@ are always regenerated; failed steps have their partial outputs deleted and
 are retried `--retries` times (default 1) before the run stops. Kill the
 run at any time and re-run the same command to resume.
 
-`call_tss.py` / `call_tts.py` always run (they take seconds–minutes) and
-write to a fresh `--outdir` if you want to compare parameter choices side
-by side.
+`call_tss.py` / `call_tts.py` / `transcripts.py` always run (they take
+seconds–minutes) and write to a fresh `--outdir` if you want to compare
+parameter choices side by side.
 
 ### Re-tuning TSS/TTS without re-processing
 
@@ -267,6 +273,66 @@ table is purely additive. For annotating genomes, join on `id` and weigh
 seen in a handful of reads is weaker evidence for a real 3′-end than a
 30% drop backed by thousands.
 
+## Transcript annotation
+
+`transcripts.py` (stage 5) turns the boundary calls into a transcript
+annotation: it pairs every called TSS with every called TTS that full-length
+enriched reads physically connect, and keeps the weight of evidence of both
+ends on each row.
+
+```bash
+pixi run python transcripts.py --sample R7A --id R7A
+# flags: --tolerance 15 (bp end-matching window), --min-spanning 1
+```
+
+**Pairing rule.** Every mapped read contributes its 5′ and 3′ alignment
+ends (orientation-resolved per strand). A read supports a transcript when
+its 5′ end falls within ±`--tolerance` bp of a called TSS and its 3′ end
+within the same window of a called TTS, same strand, in transcript
+orientation (TSS upstream of TTS). The default tolerance of 15 bp reflects
+the empirical end-offset distribution on the R7A validation data: both ends
+peak sharply within ~5 bp of the called decision position, with a flat
+alignment-noise tail beyond ~10 bp. Reads matching several boundaries within
+the window contribute to every combination; both-ends-matched reads in the
+wrong orientation are counted as discordant (0 on R7A) and never pair.
+
+**Nothing is filtered; spanning reads only ever ADD evidence.** ONT reads
+are frequently truncated, so most boundaries have no full-length read
+linkage — a missing link is not evidence against a transcript. Every
+boundary therefore ends up annotated:
+
+| `linkage` | meaning |
+|---|---|
+| `observed` | ≥ `--min-spanning` concordant full-length reads connect TSS↔TTS |
+| `tss_only` | TSS with no observed partner — predicted transcript, TSS evidence only |
+| `tts_only` | TTS with no observed partner — predicted transcript, TTS evidence only |
+
+Outputs (`results/transcripts/<sample>/<ident>/`):
+
+- `transcripts_<sample>_<id>.csv` — one row per annotated transcript:
+  coordinates + length, `spanning_reads`, a competition `rank` (observed
+  rows only, by spanning reads), one-end support (`tss_5prime_reads`,
+  `tts_3prime_reads` — reads whose 5′/3′ end matches the boundary, paired
+  or not), join keys (`tss_id`, `tts_id`) into the two evidence tables, the
+  boundaries' evidence columns inherited verbatim (`tss_evidence`,
+  `tss_ratio`, `tss_rpm_enriched`, `tss_rank`, `tts_status`, `tts_drop`,
+  `tts_rpm_enriched`, `tts_rank`), and `n_tss_partners` /
+  `n_tts_partners` — how many distinct transcripts share each endpoint
+  (≥ 2 flags an alternative promoter / terminator; shared endpoints stay
+  distinct rows). Read names are not emitted (counts only).
+- `transcripts_<sample>_<id>.bed` — observed transcripts only, for genome
+  browsers (score = spanning-read count).
+
+On the R7A validation data: 2,875 TSS + 758 TTS candidates → **3,700
+annotated transcripts** (1,575 observed, 2,119 `tss_only`, 6 `tts_only`),
+0 discordant. The strongest observed transcript is an 82-bp leader with
+74,238 spanning reads; two identical 2,552-bp operons 7.5 kb apart each
+carry 48,819 spanning reads (repeated family — reads spread across the
+copies, both reported); one shared 3′-end peak anchors 33 well-supported
+alternative promoters. Rows whose TSS is `not_enriched` or whose TTS is
+`dropped` still appear (163 observed rows have a `not_enriched` TSS): the
+evidence columns carry the weight, the table does not pre-judge.
+
 ## CLI
 
 ```
@@ -295,6 +361,10 @@ python call_tss.py --sample S [--id I] [--fasta F] [--results DIR]
 python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
   [--peaks-dir DIR] [--bam F] [--outdir DIR]
   [--threshold 0.20] [--upstream 30] [--downstream 30]
+
+python transcripts.py --sample S [--id I] [--results DIR]
+  [--bam F] [--tss-evidence F] [--tts-evidence F] [--outdir DIR]
+  [--tolerance 15] [--min-spanning 1]
 ```
 
 ## Deviations from upstream (deliberate)
@@ -339,7 +409,8 @@ python call_tts.py --sample S [--id I] [--fasta F] [--results DIR]
 `tests/test_equivalence.py` checks the rewritten TSS/TTS annotation against
 brute-force references implementing the original awk semantics on synthetic
 data; `tests/test_tss_evidence.py` and `tests/test_tts_evidence.py` check
-the all-peaks evidence tables;
+the all-peaks evidence tables; `tests/test_transcripts.py` checks the
+read–boundary pairing rule and the transcript annotation table;
 `tests/test_detect_primers.py` checks primer auto-detection;
 `tests/test_param_hash.py` checks the resume hashes of
 `readprepmap.py`/`peaks.py`. `pixi run test` runs them all.
