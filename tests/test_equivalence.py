@@ -18,8 +18,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-import tss_annotate  # noqa: E402
-import tts_annotate  # noqa: E402
+import call_tss  # noqa: E402
+import call_tts  # noqa: E402
 
 
 def fmt(x: float) -> str:
@@ -107,7 +107,7 @@ def make_tts_case(seed: int, n_reads: int, n_peaks: int, L: int):
 def test_tts_equivalence(seed, sign):
     peaks, reads, L = make_tts_case(seed, n_reads=400, n_peaks=120, L=2000)
     threshold = 0.20
-    got = tts_annotate.compute_ratios(peaks, reads, {"chr1": L}, sign,
+    got = call_tts.compute_ratios(peaks, reads, {"chr1": L}, sign,
                                       threshold)
     want = brute_tts(peaks, reads, L, sign, threshold)
     assert got == want
@@ -122,7 +122,7 @@ def test_tts_gate_and_threshold():
     peaks = [("chr1", 50.0, "50"),     # coverage both sides -> drop 0
              ("chr1", 100.0, "100"),   # only upstream coverage -> kept
              ("chr1", 150.0, "150")]   # no upstream coverage -> gate fails
-    got = tts_annotate.compute_ratios(peaks, reads, {"chr1": L}, "plus", 0.20)
+    got = call_tts.compute_ratios(peaks, reads, {"chr1": L}, "plus", 0.20)
     assert len(got) == 1
     f = got[0].split()
     assert f[1] == "100"
@@ -133,7 +133,7 @@ def test_tts_gate_and_threshold():
 def test_rangebit_against_naive():
     rng = random.Random(42)
     n = 300
-    bit = tts_annotate.RangeBIT(n)
+    bit = call_tts.RangeBIT(n)
     depth = [0] * n
     for _ in range(200):
         l = rng.randrange(0, n)
@@ -233,7 +233,7 @@ def test_tss_pair_order_and_matching():
                                                            302: 5, 398: 5})
     ctl = make_clustered_rows("c", [100, 250, 300, 400], {100: 1, 250: 1,
                                                            300: 2, 400: 1})
-    pairs = tss_annotate.build_overlap_pairs(enr, ctl, max_error=2,
+    pairs = call_tss.build_overlap_pairs(enr, ctl, max_error=2,
                                              legacy=False)
     # exact: (100,100); remaining = [250, 300, 400]
     # higher_1: 300+1=301 no; 400+1=401 no; 250+1 no
@@ -252,11 +252,11 @@ def test_tss_legacy_keeps_exact_matches_in_error_search():
     ctl = make_clustered_rows("c", [100, 105], {100: 1, 105: 1})
     # fixed semantics: exact (100) excluded from error search; 105 matches
     # nothing within +-2 -> only the exact pair
-    pairs_fixed = tss_annotate.build_overlap_pairs(enr, ctl, 2, legacy=False)
+    pairs_fixed = call_tss.build_overlap_pairs(enr, ctl, 2, legacy=False)
     assert pairs_fixed == [("chr1", 100.0, "chr1", 100.0)]
     # legacy (upstream bug): 100 also enters the error search -> 100+2=102
     # matches the enriched peak at 102
-    pairs_legacy = tss_annotate.build_overlap_pairs(enr, ctl, 2, legacy=True)
+    pairs_legacy = call_tss.build_overlap_pairs(enr, ctl, 2, legacy=True)
     assert ("chr1", 102.0, "chr1", 100.0) in pairs_legacy
 
 
@@ -274,23 +274,23 @@ def test_tss_ratio_chain_end_to_end(tmp_path):
     def write_csv(path, rows):
         with open(path, "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow([""] + tss_annotate.CLUSTERED_COLS)  # row-name col
+            w.writerow([""] + call_tss.CLUSTERED_COLS)  # row-name col
             for i, r in enumerate(rows, start=1):
-                w.writerow([i] + [r[c] for c in tss_annotate.CLUSTERED_COLS])
+                w.writerow([i] + [r[c] for c in call_tss.CLUSTERED_COLS])
 
     for sign in ("plus", "minus"):
         p_enr = tmp_path / f"enr.{sign}.csv"
         p_ctl = tmp_path / f"ctl.{sign}.csv"
         write_csv(p_enr, enr)
         write_csv(p_ctl, ctl)
-        cfg = {"peak alignment error": 2, "TSS Threshold": 1}
         paths = {
             f"clustered_enr_{sign}": p_enr,
             f"clustered_ctl_{sign}": p_ctl,
             "tss_dir": tmp_path,
             "sample": "S", "ident": "I",
         }
-        tss_annotate.annotate_sign(sign, cfg, paths, legacy=False)
+        call_tss.annotate_sign(sign, paths, threshold=1, max_error=2,
+                               legacy=False)
         got = [line.split(",") for line in
                (tmp_path / f"enr_ratios_S_I.{sign}.csv").read_text()
                .splitlines()]
@@ -304,20 +304,20 @@ def test_tss_reader_handles_both_layouts(tmp_path):
     without = tmp_path / "without.csv"
     with open(with_rowname, "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow([""] + tss_annotate.CLUSTERED_COLS)
-        w.writerow([1] + [rows[0][c] for c in tss_annotate.CLUSTERED_COLS])
+        w.writerow([""] + call_tss.CLUSTERED_COLS)
+        w.writerow([1] + [rows[0][c] for c in call_tss.CLUSTERED_COLS])
     with open(without, "w", newline="") as fh:
         w = csv.writer(fh)
-        w.writerow(tss_annotate.CLUSTERED_COLS)
-        w.writerow([rows[0][c] for c in tss_annotate.CLUSTERED_COLS])
-    assert tss_annotate.read_clustered(with_rowname) == rows
-    assert tss_annotate.read_clustered(without) == rows
+        w.writerow(call_tss.CLUSTERED_COLS)
+        w.writerow([rows[0][c] for c in call_tss.CLUSTERED_COLS])
+    assert call_tss.read_clustered(with_rowname) == rows
+    assert call_tss.read_clustered(without) == rows
 
 
 def test_awk_div_semantics():
-    assert tss_annotate.awk_div("3", "2") == 1.5
-    assert tss_annotate.awk_div("0", "0") != tss_annotate.awk_div("0", "0")
+    assert call_tss.awk_div("3", "2") == 1.5
+    assert call_tss.awk_div("0", "0") != call_tss.awk_div("0", "0")
     import math
-    assert math.isnan(tss_annotate.awk_div("0", "0"))
-    assert tss_annotate.awk_div("5", "0") == float("inf")
-    assert tss_annotate.awk_div("-5", "0") == float("-inf")
+    assert math.isnan(call_tss.awk_div("0", "0"))
+    assert call_tss.awk_div("5", "0") == float("inf")
+    assert call_tss.awk_div("-5", "0") == float("-inf")

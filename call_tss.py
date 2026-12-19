@@ -1,17 +1,34 @@
 #!/usr/bin/env python3
 """
+ONT cappable-seq: TSS calling (stage 3 of 4) -- standalone, flag-driven.
+
 Single-pass TSS annotation -- semantics-preserving rewrite of the upstream
 annotateTSS.smk rules (getPeaks -> splitOverlappingPeaks ->
 getOverlappingPeaksWithError -> getAllOverlappingPeaks ->
 getInformationFromOverlappingPeaks -> *PeaksToBedFile ->
 combinePosAndNegBedFiles -> extractSequencesTSS).
 
+Consumes the clustered 5' end peak CSVs produced by peaks.py and writes
+enrichment ratios, per-condition BED files and extracted sequences under
+results/transcript_boundaries/TSS_<sample>/TSS_<sample>_<id>/.
+
+All tunables are CLI flags (no config file), so TSS calling can be
+iterated as often as wanted without re-processing anything upstream:
+
+  python call_tss.py --sample R7A --id R7A
+  python call_tss.py --sample R7A --threshold 2 --error 3 --upstream 40
+  python call_tss.py --sample R7A --outdir /tmp/tss_test --threshold 1.5
+
+Defaults match config.yaml (threshold 1, error margin 2, extraction
+40 bp upstream / 0 bp downstream); --fasta auto-discovers
+input/genome_data/<sample>.fasta, every path has an override flag.
+
 Why the rewrite: the upstream rules re-scan both clustered-peak CSVs with a
 full `awk` pass *per overlapping peak* (bash while-loop). At bacterial
 sequencing depth (thousands of peaks) that takes days; this version does the
 same computation in linear time with hash lookups.
 
-Upstream column conventions (clustered CSV produced by peak_clustering.r):
+Upstream column conventions (clustered CSV produced by scripts/cluster_peaks.py):
   write.csv may prepend an unnamed row-name column; both layouts are handled.
   Named columns (in order, after the optional row-name column):
     chr, start_peak, end_peak, qvalue, prominence, strand_peak, width,
@@ -56,9 +73,10 @@ from collections import defaultdict
 from itertools import zip_longest
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO))
-from pipeline import load_config  # noqa: E402
+REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO / "scripts"))
+from paths import (clustered_csv as _clustered_csv,  # noqa: E402
+                   fai_for, tss_dir as _tss_dir)
 
 CLUSTERED_COLS = [
     "chr", "start_peak", "end_peak", "qvalue", "prominence", "strand_peak",
@@ -68,7 +86,7 @@ CLUSTERED_COLS = [
 
 
 def read_clustered(path: Path) -> list[dict]:
-    """Read a peak_clustering.r output CSV; values kept as raw strings."""
+    """Read a scripts/cluster_peaks.py output CSV; values kept as raw strings."""
     with open(path, newline="") as fh:
         header = next(csv.reader(fh))
         rows = [r for r in csv.reader(fh) if r]
@@ -144,13 +162,13 @@ def awk_div(num: str, den: str) -> float:
     return n / d
 
 
-def annotate_sign(sign: str, cfg: dict, paths: dict, legacy: bool) -> list[dict]:
+def annotate_sign(sign: str, paths: dict, threshold: float, max_error: int,
+                  legacy: bool) -> list[dict]:
     """Run the full per-sign TSS annotation chain; returns ratio rows."""
     enr = read_clustered(paths["clustered_enr_" + sign])
     ctl = read_clustered(paths["clustered_ctl_" + sign])
 
-    pairs = build_overlap_pairs(enr, ctl, cfg["peak alignment error"],
-                                legacy)
+    pairs = build_overlap_pairs(enr, ctl, max_error, legacy)
 
     enr_by_key: dict[tuple, list[dict]] = defaultdict(list)
     for rec in enr:
@@ -159,7 +177,6 @@ def annotate_sign(sign: str, cfg: dict, paths: dict, legacy: bool) -> list[dict]
     for rec in ctl:
         ctl_by_key[dv_key(rec)].append(rec)
 
-    threshold = float(cfg["TSS Threshold"])
     rows: list[list[str]] = []
     n_incomplete = 0
     for chr_e, dv_e, chr_c, dv_c in pairs:
@@ -200,11 +217,11 @@ def annotate_sign(sign: str, cfg: dict, paths: dict, legacy: bool) -> list[dict]
 
 
 def write_bed_file(rows: list[dict] | list[list[str]], side: str, sign: str,
-                   cfg: dict, paths: dict) -> Path:
+                   upstream: int, downstream: int, paths: dict) -> Path:
     """Write the per-condition peaks BED for one strand (upstream
     Pos/NegPeaksToBedFile). `side` is 'enriched' or 'control'."""
-    up = cfg["TSS sequence extraction"]["upstream"]
-    down = cfg["TSS sequence extraction"]["downstream"]
+    up = upstream
+    down = downstream
     prefix = "TSS_POS" if sign == "plus" else "TSS_NEG"
     strand = "+" if sign == "plus" else "-"
     # column offsets into the 15-field ratio row
@@ -223,50 +240,123 @@ def write_bed_file(rows: list[dict] | list[list[str]], side: str, sign: str,
     return out
 
 
+def default_fasta(sample: str) -> Path:
+    """Auto-discover the reference genome for a sample name."""
+    for cand in (REPO / "input" / "genome_data" / f"{sample}.fasta",
+                 REPO / "input" / "genome_data" / sample / f"{sample}.fasta",
+                 REPO / f"{sample}.fasta"):
+        if cand.exists():
+            return cand
+    sys.exit(f"ERROR: no reference FASTA found for sample '{sample}' "
+             f"(looked in input/genome_data/{sample}.fasta, "
+             f"input/genome_data/{sample}/{sample}.fasta, {sample}.fasta); "
+             f"pass --fasta explicitly")
+
+
+def ensure_fai(fasta: Path) -> Path:
+    fai = fai_for(fasta)
+    if not fai.exists():
+        subprocess.run(["samtools", "faidx", str(fasta)], check=True)
+    return fai
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--config", default=str(REPO / "config.yaml"))
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sample", required=True, help="sample name "
+                    "(e.g. R7A); drives auto-derived input/output paths")
+    ap.add_argument("--id", default=None,
+                    help="sample ID (default: --sample)")
+    ap.add_argument("--fasta", default=None,
+                    help="reference FASTA (default: auto-discover "
+                         "input/genome_data/<sample>.fasta)")
+    ap.add_argument("--results", default=str(REPO / "results"),
+                    help="results directory (default: <repo>/results)")
+    ap.add_argument("--peaks-dir", default=None,
+                    help="clustered-peak CSV directory "
+                         "(default: <results>/peak_calling)")
+    ap.add_argument("--outdir", default=None,
+                    help="output directory (default: <results>/"
+                         "transcript_boundaries/TSS_<sample>/"
+                         "TSS_<sample>_<id>)")
+    ap.add_argument("--enr-plus", dest="enr_plus", default=None,
+                    help="override enriched plus-strand clustered CSV")
+    ap.add_argument("--enr-minus", dest="enr_minus", default=None,
+                    help="override enriched minus-strand clustered CSV")
+    ap.add_argument("--ctl-plus", dest="ctl_plus", default=None,
+                    help="override control plus-strand clustered CSV")
+    ap.add_argument("--ctl-minus", dest="ctl_minus", default=None,
+                    help="override control minus-strand clustered CSV")
+    ap.add_argument("--threshold", type=float, default=1.0,
+                    help="keep peaks with enrichment ratio > threshold "
+                         "(default: 1.0, config.yaml 'TSS Threshold')")
+    ap.add_argument("--error", type=int, default=2,
+                    help="peak alignment error margin in bp "
+                         "(default: 2, config.yaml 'peak alignment error')")
+    ap.add_argument("--upstream", type=int, default=40,
+                    help="BED window upstream of the TSS, bp "
+                         "(default: 40, config.yaml 'TSS sequence "
+                         "extraction.upstream')")
+    ap.add_argument("--downstream", type=int, default=0,
+                    help="BED window downstream of the TSS, bp "
+                         "(default: 0, config.yaml 'TSS sequence "
+                         "extraction.downstream')")
     ap.add_argument("--legacy-overlap", action="store_true",
                     help="reproduce the upstream grep -Fxv bug (all control "
                          "peaks enter the error-margin search)")
     args = ap.parse_args()
 
-    cfg = load_config(Path(args.config))
-    sample, ident = cfg["Sample name"], cfg["ID"]
-    res = REPO / "results"
-    peaks_dir = res / "peak_calling"
-    tss_dir = res / "transcript_boundaries" / f"TSS_{sample}" / f"TSS_{sample}_{ident}"
-    tss_dir.mkdir(parents=True, exist_ok=True)
+    sample = args.sample
+    ident = args.id or sample
+    res = Path(args.results)
+    peaks_dir = (Path(args.peaks_dir) if args.peaks_dir
+                 else res / "peak_calling")
+    outdir = (Path(args.outdir) if args.outdir
+              else _tss_dir(res, sample, ident))
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    fasta = Path(args.fasta) if args.fasta else default_fasta(sample)
+    if not fasta.exists():
+        sys.exit(f"ERROR: FASTA not found: {fasta}")
+    ensure_fai(fasta)
 
     paths = {
         "sample": sample,
         "ident": ident,
-        "tss_dir": tss_dir,
-        "fasta": REPO / cfg["fasta file"],
+        "tss_dir": outdir,
+        "fasta": fasta,
     }
     # key abbreviations must match annotate_sign(): enr / ctl
-    for cond, abbrev in (("enriched", "enr"), ("control", "ctl")):
+    overrides = {"enriched": {"plus": args.enr_plus, "minus": args.enr_minus},
+                 "control": {"plus": args.ctl_plus, "minus": args.ctl_minus}}
+    for cond in ("enriched", "control"):
+        abbrev = "enr" if cond == "enriched" else "ctl"
         for sign in ("plus", "minus"):
-            paths[f"clustered_{abbrev}_{sign}"] = (
-                peaks_dir / f"{sample}_{cond}_{ident}.5end.{sign}"
-                f".peaks.oracle.narrowPeak.counts.clustered.csv")
+            p = (Path(overrides[cond][sign]) if overrides[cond][sign]
+                 else _clustered_csv(peaks_dir, sample, ident, cond, 5, sign))
+            if not p.exists():
+                sys.exit(f"ERROR: missing input {p}\n"
+                         f"hint: run peaks.py first (it produces the "
+                         f"clustered peak CSVs)")
+            paths[f"clustered_{abbrev}_{sign}"] = p
 
     all_rows: dict[str, list] = {}
     for sign in ("plus", "minus"):
-        all_rows[sign] = annotate_sign(sign, cfg, paths, args.legacy_overlap)
+        all_rows[sign] = annotate_sign(sign, paths, args.threshold,
+                                       args.error, args.legacy_overlap)
 
     # BED files + combination + sequence extraction, once per condition
     for side in ("enriched", "control"):
-        combined = paths["tss_dir"] / (
-            f"{sample}_{side}_{ident}_peaks.bed")
+        combined = outdir / f"{sample}_{side}_{ident}_peaks.bed"
         with open(combined, "w") as out:
             for sign in ("plus", "minus"):       # upstream: cat plus minus
-                bed = write_bed_file(all_rows[sign], side, sign, cfg, paths)
+                bed = write_bed_file(all_rows[sign], side, sign,
+                                     args.upstream, args.downstream, paths)
                 out.write(bed.read_text())
-        fa_out = paths["tss_dir"] / (
-            f"TSS_seq_{sample}_{side}_{ident}.fa.out")
+        fa_out = outdir / f"TSS_seq_{sample}_{side}_{ident}.fa.out"
         subprocess.run(
-            ["bedtools", "getfasta", "-fi", str(paths["fasta"]),
+            ["bedtools", "getfasta", "-fi", str(fasta),
              "-bed", str(combined), "-fo", str(fa_out), "-s", "-name"],
             check=True)
         n = sum(1 for line in open(fa_out) if line.startswith(">"))

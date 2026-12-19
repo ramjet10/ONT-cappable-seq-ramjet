@@ -1,4 +1,12 @@
-# ONT cappable-seq pipeline configuration
+# ONT cappable-seq pipeline configuration -- stages 1-2 only.
+#
+# readprepmap.py uses: Sample name, fasta file, enriched/control fastq, ID,
+#                    threads.
+# peaks.py uses:      Sample name, ID, threads, cluster width,
+#                    minimum coverage.
+# TSS/TTS tuning is NOT here anymore: call_tss.py / call_tts.py take every
+# parameter as a CLI flag (see `--help`; defaults match the upstream paper
+# defaults), so annotation can be re-tuned without touching this file.
 #
 # Schema follows the upstream LoGT-KULeuven/ONT-cappable-seq config, plus a
 # `threads` option for tool-level parallelism. Edit the paths / sample name
@@ -31,20 +39,8 @@ minimum coverage:
     TSS: 2
     TTS: 5
 
-# Max distance (bp) between an enriched and a control peak that still counts
-# as "the same" peak during TSS overlap matching.
-peak alignment error: 2
-
-# Enrichment-ratio threshold for calling a TSS (enriched RPM / control RPM).
-TSS Threshold: 1
-# Minimum coverage-drop fraction (1 - downstream/upstream) for calling a TTS.
-TTS threshold: 0.20
-
-# Sequences extracted around each boundary (bedtools getfasta windows).
-TSS sequence extraction:
-  upstream: 40
-  downstream: 0
-
-TTS sequence extraction:
-  upstream: 30
-  downstream: 30
+# TSS/TTS parameters moved to CLI flags of call_tss.py / call_tts.py:
+#   --error        (peak alignment error,      default 2)
+#   --threshold    (TSS Threshold: 1 / TTS threshold: 0.20)
+#   --upstream/--downstream (sequence extraction windows: TSS 40/0, TTS 30/30)
+#   --legacy-overlap (TSS only; reproduce the upstream grep -Fxv bug)

@@ -1,7 +1,7 @@
 [workspace]
 name = "ont-cappable-seq-ramjet"
 version = "1.0.0"
-description = "ONT cappable-seq transcription boundary pipeline (TSS/TTS) with step-level resume, single-file scheduler"
+description = "ONT cappable-seq transcription boundary pipeline (TSS/TTS): readprepmap.py + peaks.py + call_tss.py/call_tts.py with step-level resume"
 authors = ["Josh"]
 channels = ["conda-forge", "bioconda"]
 platforms = ["linux-64"]
@@ -16,7 +16,8 @@ samtools = ">=1.18"          # sort / index / counting
 samclip = ">=0.4"            # soft-clip limiting around reference ends (tseemann/samclip, 0.4.0 is latest on bioconda)
 bedtools = ">=2.31"          # genomecov / intersect / getfasta / bamtobed
 
-# Python libs used by ported scripts (peak_calling.py, remove_empty_seqs.py)
+# Python libs used by the helper scripts (call_peaks.py, cluster_peaks.py,
+# drop_empty_reads.py) and by pychopper
 biopython = ">=1.83"
 # pandas <3: pychopper 2.7.10 (latest) calls float(Series) in its report
 # code, which pandas 3 turns into a hard TypeError -> pychopper always
@@ -24,20 +25,20 @@ biopython = ">=1.83"
 pandas = ">=2.2,<3"
 scipy = ">=1.11"
 numpy = ">=1.26"
-pybedtools = ">=0.11"
 pyyaml = ">=6.0"
-
-# R for peak clustering (upstream peak_clustering.r)
-r-base = "*"
-r-dplyr = ">=1.1"
 
 # dev/test tooling (small pure-python packages)
 pytest = ">=8.0"
 
 [tasks]
-# Convenience: run the full pipeline (edit config.yaml first)
-run = "python pipeline.py run"
-list = "python pipeline.py --list"
-dry-run = "python pipeline.py --dry-run"
+# Stage 1: read preparation + mapping (edit config.yaml first)
+run = "python readprepmap.py run"
+list = "python readprepmap.py --list"
+dry-run = "python readprepmap.py --dry-run"
+# Stage 2: peak calling (params from config.yaml)
+peaks = "python peaks.py"
+# Stages 3-4 are flag-driven, no pixi task needed:
+#   pixi run python call_tss.py --sample R7A --threshold 2
+#   pixi run python call_tts.py --sample R7A --threshold 0.3
 test = "pytest tests/ -v"
-install-check = "python -c \"import pandas, scipy, numpy, Bio, pybedtools, yaml; print('python deps OK')\""
+install-check = "python -c \"import pandas, scipy, numpy, Bio, yaml; print('python deps OK')\""

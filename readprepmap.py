@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
 """
-ONT cappable-seq pipeline -- single-file scheduler with step-level resume.
+ONT cappable-seq: read preparation + mapping (stage 1 of 4).
 
-Port of the LoGT-KULeuven/ONT-cappable-seq Snakemake workflow
-(https://github.com/LoGT-KULeuven/ONT-cappable-seq) to a dependency-light
-Python runner for local execution. Scientific logic is preserved; see
-README.md for the list of deliberate deviations/bug fixes.
+Port of the read-prep and mapping rules of the LoGT-KULeuven/ONT-cappable-
+seq Snakemake workflow (https://github.com/LoGT-KULeuven/ONT-cappable-seq)
+to a dependency-light Python runner for local execution. Scientific logic
+is preserved; see README.md for the list of deliberate deviations/bug fixes.
+
+This script covers pychopper -> cutadapt -> minimap2 mapping + indexing
+ONLY. Peak calling and TSS/TTS annotation are separate tools, so mapping
+outputs can be reused while tuning the annotation:
+
+  readprepmap.py  reads -> full-length/trimmed FASTQs -> sorted BAMs
+  peaks.py        BAMs -> clustered TSS/TTS peak CSVs (config.yaml params)
+  call_tss.py     TSS calling, CLI flags (no config file)
+  call_tts.py     TTS calling, CLI flags (no config file)
 
 Design
 ------
@@ -29,12 +38,11 @@ Design
 
 Usage
 -----
-  python pipeline.py run                 # run everything that is not up-to-date
-  python pipeline.py run --stage mapping # run up to and including 'mapping'
-  python pipeline.py run --only map_enriched
-  python pipeline.py run --force         # ignore up-to-date state
-  python pipeline.py --dry-run           # show what would run
-  python pipeline.py --list              # list steps, stages, deps, outputs
+  python readprepmap.py run                 # everything that is not up-to-date
+  python readprepmap.py run --only map_enriched
+  python readprepmap.py run --force         # ignore up-to-date state
+  python readprepmap.py --dry-run           # show what would run
+  python readprepmap.py --list              # list steps, deps, outputs
 """
 
 from __future__ import annotations
@@ -56,9 +64,6 @@ import yaml
 
 REPO = Path(__file__).resolve().parent
 
-# Pipeline stages, in execution order. Used by --stage.
-STAGES = ["readprep", "mapping", "peaks", "annotation"]
-
 PRINT_LOCK = threading.Lock()
 
 
@@ -74,11 +79,11 @@ def log(msg: str) -> None:
 def load_config(path: Path) -> dict:
     with open(path) as fh:
         cfg = yaml.safe_load(fh)
+    # Read-prep/mapping keys only. Peak-calling parameters (cluster width,
+    # minimum coverage) are validated by peaks.py; the TSS/TTS tunables are
+    # CLI flags of call_tss.py / call_tts.py (no config file).
     required = [
         "Sample name", "fasta file", "enriched fastq", "control fastq", "ID",
-        "cluster width", "minimum coverage", "peak alignment error",
-        "TSS Threshold", "TTS threshold",
-        "TSS sequence extraction", "TTS sequence extraction",
     ]
     missing = [k for k in required if k not in cfg]
     if missing:
@@ -101,8 +106,10 @@ class Step:
     scratch: Path | None = None  # intermediates dir (removed on success)
     hash_extra: list[Path] = dataclasses.field(default_factory=list)  # e.g. scripts
     # Config parameters consumed at runtime by the step's scripts (not
-    # interpolated into `command`); hashing them means editing e.g. the TSS
-    # threshold in config.yaml automatically invalidates just this step.
+    # interpolated into `command`); they are part of the resume hash, so
+    # editing them invalidates the step. No current step needs this (all
+    # parameters are interpolated into commands) -- kept so any future step
+    # whose helper script reads config values at runtime stays resume-correct.
     param_hash: dict = dataclasses.field(default_factory=dict)
 
     def command_hash(self) -> str:
@@ -112,8 +119,11 @@ class Step:
             h.update(str(p).encode())
         for p in self.hash_extra:
             h.update(hashlib.sha256(p.read_bytes()).digest())
-        h.update(json.dumps(self.param_hash, sort_keys=True,
-                            default=str).encode())
+        if self.param_hash:
+            # Only hashed when non-empty, so steps recorded by older versions
+            # (which predate param_hash) stay valid.
+            h.update(json.dumps(self.param_hash, sort_keys=True,
+                                default=str).encode())
         return h.hexdigest()
 
     def state_file(self) -> Path:
@@ -146,7 +156,6 @@ def build_steps(cfg: dict, config_path: Path) -> list[Step]:
     pych_dir = res / "processed_fastq" / "pychopper" / f"pychopper_{sample}_{ident}"
     cutadapt_dir = res / "processed_fastq" / "cutadapt"
     bam_dir = res / "alignments" / f"BAM_files_{sample}"
-    peaks_dir = res / "peak_calling"
     scratch = res / "scratch"
 
     steps: list[Step] = []
@@ -183,16 +192,16 @@ def build_steps(cfg: dict, config_path: Path) -> list[Step]:
             inputs=[out_fq],
             outputs=[cut_out],
             scratch=s,
-            hash_extra=[scripts / "remove_empty_seqs.py"],
+            hash_extra=[scripts / "drop_empty_reads.py"],
             command=(
                 f"mkdir -p {cutadapt_dir} {s}\n"
                 # 1) trim 3' adapter (upstream rule 'cutadapt')
                 f"cutadapt -a {cutadapt_adapter} -e 0.1 -j {threads} "
                 f"-o {s}/tmp1.fq {out_fq}\n"
                 # 2) poly-A tail removal, drop empty reads, --max-aer
-                #    (upstream rules 'cutadapt2' + remove_empty_seqs.py)
+                #    (upstream rules 'cutadapt2' + empty-read filter)
                 f"cutadapt --poly-a -j {threads} -o {s}/tmp2.fq {s}/tmp1.fq\n"
-                f"python {scripts/'remove_empty_seqs.py'} {s}/tmp2.fq {s}/tmp3.fq\n"
+                f"python {scripts/'drop_empty_reads.py'} {s}/tmp2.fq {s}/tmp3.fq\n"
                 f"cutadapt -j {threads} -o {s}/tmp4.fq {s}/tmp3.fq --max-aer 0.1\n"
                 # 3) trim 5' SSPII+linker (upstream rule 'cutadapt3')
                 f"cutadapt -g {sspi_g} -e 0.1 -j {threads} -o {cut_out} {s}/tmp4.fq"
@@ -233,117 +242,6 @@ def build_steps(cfg: dict, config_path: Path) -> list[Step]:
             outputs=[Path(str(bam) + ".bai")],
             command=f"LC_ALL=C samtools index {bam}",
         ))
-
-    # ---- stage: peaks ------------------------------------------------------
-    # One step per (end, condition, strand) chain:
-    # genomecov -> peak_calling -> intersect -> +total reads -> clustering.
-    # 3' end peak calling is only needed for the enriched sample (upstream
-    # annotateTTS.smk consumes enriched 3end peaks only), so the control
-    # 3end chain is skipped -- that saves a full pass over the (much larger)
-    # control BAM.
-    for end in (5, 3):
-        txs = "TSS" if end == 5 else "TTS"
-        cluster_width = cfg["cluster width"][txs]
-        conds = ("enriched", "control") if end == 5 else ("enriched",)
-        for cond in conds:
-            bam = bam_dir / f"{sample}_{cond}_{ident}.sorted.bam"
-            for sign, sym in (("plus", "+"), ("minus", "-")):
-                min_cov = cfg["minimum coverage"][cond][txs]
-                clustered = (
-                    peaks_dir /
-                    f"{sample}_{cond}_{ident}.{end}end.{sign}"
-                    f".peaks.oracle.narrowPeak.counts.clustered.csv"
-                )
-                s = scratch / f"peaks_{end}end_{cond}_{sign}"
-                add(Step(
-                    name=f"peaks_{end}end_{cond}_{sign}",
-                    stage="peaks",
-                    inputs=[bam],
-                    outputs=[clustered],
-                    scratch=s,
-                    hash_extra=[scripts / "peak_calling.py",
-                                scripts / "peak_clustering.r"],
-                    command=(
-                        f"mkdir -p {peaks_dir} {s}\n"
-                        f"bedtools genomecov -ibam {bam} -bga -{end} -strand {sym} "
-                        f"> {s}/bg.bedgraph\n"
-                        f"python {scripts/'peak_calling.py'} {s}/bg.bedgraph "
-                        f"{s}/peaks.narrowPeak {sym}\n"
-                        f"bedtools intersect -wao -a {s}/peaks.narrowPeak "
-                        f"-b {s}/bg.bedgraph > {s}/counts\n"
-                        f"total_mapped=$(samtools view -c -F4 {bam})\n"
-                        f"awk -v total_mapped=$total_mapped '{{print $0, total_mapped}}' "
-                        f"{s}/counts > {s}/counts.withTR\n"
-                        f"Rscript {scripts/'peak_clustering.r'} {s}/counts.withTR "
-                        f"{sym} {cluster_width} {min_cov} {clustered}"
-                    ),
-                ))
-
-    # ---- stage: annotation -------------------------------------------------
-    tss_dir = res / "transcript_boundaries" / f"TSS_{sample}" / f"TSS_{sample}_{ident}"
-    clustered5 = {
-        (c, s): peaks_dir /
-        f"{sample}_{c}_{ident}.5end.{s}.peaks.oracle.narrowPeak.counts.clustered.csv"
-        for c in ("enriched", "control") for s in ("plus", "minus")
-    }
-    tss_outputs = []
-    for sign in ("plus", "minus"):
-        tss_outputs += [
-            tss_dir / f"enr_ratios_{sample}_{ident}.{sign}.csv",
-            tss_dir / f"{sample}_enriched_{ident}_peaks.{sign}.bed",
-            tss_dir / f"{sample}_control_{ident}_peaks.{sign}.bed",
-        ]
-    tss_outputs += [
-        tss_dir / f"TSS_seq_{sample}_enriched_{ident}.fa.out",
-        tss_dir / f"TSS_seq_{sample}_control_{ident}.fa.out",
-    ]
-    add(Step(
-        name="tss",
-        stage="annotation",
-        inputs=list(clustered5.values()) + [fasta, fai],
-        outputs=tss_outputs,
-        hash_extra=[scripts / "tss_annotate.py"],
-        param_hash={
-            "peak alignment error": cfg["peak alignment error"],
-            "TSS Threshold": cfg["TSS Threshold"],
-            "TSS sequence extraction": cfg["TSS sequence extraction"],
-        },
-        command=(
-            f"mkdir -p {tss_dir}\n"
-            f"python {scripts/'tss_annotate.py'} --config {config_path}"
-        ),
-    ))
-
-    tts_dir = res / "transcript_boundaries" / f"TTS_{sample}" / f"TTS_{sample}_{ident}"
-    bam_enr = bam_dir / f"{sample}_enriched_{ident}.sorted.bam"
-    tts_outputs = []
-    for sign in ("plus", "minus"):
-        tts_outputs.append(
-            tts_dir / f"eff_ratios_{sample}_{ident}.{sign}.drop.coverage")
-    tts_outputs += [
-        tts_dir / f"TTS_{sample}_{ident}.bed",
-        tts_dir / f"TTS_{sample}_{ident}_corrected.bed",
-        tts_dir / f"TTS_seq_{sample}_{ident}.fa.out",
-    ]
-    add(Step(
-        name="tts",
-        stage="annotation",
-        inputs=[
-            peaks_dir / f"{sample}_enriched_{ident}.3end.plus.peaks.oracle.narrowPeak.counts.clustered.csv",
-            peaks_dir / f"{sample}_enriched_{ident}.3end.minus.peaks.oracle.narrowPeak.counts.clustered.csv",
-            bam_enr, fasta,
-        ],
-        outputs=tts_outputs,
-        hash_extra=[scripts / "tts_annotate.py"],
-        param_hash={
-            "TTS threshold": cfg["TTS threshold"],
-            "TTS sequence extraction": cfg["TTS sequence extraction"],
-        },
-        command=(
-            f"mkdir -p {tts_dir}\n"
-            f"python {scripts/'tts_annotate.py'} --config {config_path}"
-        ),
-    ))
 
     return steps
 
@@ -514,8 +412,6 @@ def main() -> int:
     ap.add_argument("--only", metavar="STEPS",
                     help="comma-separated step names; run exactly these "
                          "(inputs must already exist)")
-    ap.add_argument("--stage", metavar="STAGE", choices=STAGES,
-                    help="run all steps up to and including this stage")
     ap.add_argument("--force", action="store_true",
                     help="re-run selected steps even if up-to-date")
     ap.add_argument("--dry-run", action="store_true",
@@ -555,11 +451,6 @@ def main() -> int:
             sys.exit(f"unknown step(s): {', '.join(sorted(unknown))}\n"
                      f"available: {', '.join(sorted(known))}")
         selected = [st for st in steps if st.name in wanted]
-    if args.stage:
-        upto = STAGES.index(args.stage)
-        selected = [st for st in steps if STAGES.index(st.stage) <= upto]
-        if args.only:
-            sys.exit("--only and --stage are mutually exclusive")
 
     if args.dry_run:
         for st in selected:
@@ -567,6 +458,21 @@ def main() -> int:
             mark = "up-to-date" if ok else "WOULD RUN"
             print(f"  {st.name:<34} {mark} ({why})")
         return 0
+
+    # Prune state files of steps this script no longer has (e.g. after the
+    # peaks/annotation split into peaks.py + call_tss.py + call_tts.py) so
+    # they do not linger as misleading "ok" records.
+    state_dir = REPO / "results" / ".pipeline_state"
+    if state_dir.is_dir():
+        known = {st.name for st in steps}
+        stale = sorted(p for p in state_dir.glob("*.json")
+                       if p.stem not in known)
+        for p in stale:
+            p.unlink(missing_ok=True)
+        if stale:
+            log(f"[state] removed {len(stale)} stale state file(s) "
+                f"(steps moved out of this script): "
+                f"{', '.join(p.stem for p in stale)}")
 
     # sanity: external inputs must exist before we start
     miss = missing_external_inputs(selected)

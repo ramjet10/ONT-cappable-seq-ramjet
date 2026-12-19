@@ -1,8 +1,25 @@
 #!/usr/bin/env python3
 """
+ONT cappable-seq: TTS calling (stage 4 of 4) -- standalone, flag-driven.
+
 Single-pass TTS annotation -- semantics-preserving rewrite of the upstream
 annotateTTS.smk rules PosEffRatios / NegEffRatios (plus the downstream
 bed-building, negative-value correction and sequence extraction).
+
+Consumes the clustered 3' end peak CSVs (enriched only) and the enriched
+BAM produced by peaks.py / readprepmap.py, and writes efficiency-ratio
+tables, BED files and extracted sequences under
+results/transcript_boundaries/TTS_<sample>/TTS_<sample>_<id>/.
+
+All tunables are CLI flags (no config file), so TTS calling can be
+iterated as often as wanted without re-processing anything upstream:
+
+  python call_tts.py --sample R7A --id R7A
+  python call_tts.py --sample R7A --threshold 0.3 --upstream 30 --downstream 30
+
+Defaults match config.yaml (drop threshold 0.20, extraction 30 bp
+upstream / 30 bp downstream); --fasta auto-discovers
+input/genome_data/<sample>.fasta, every path has an override flag.
 
 Why the rewrite: upstream re-runs `bedtools bamtobed` + `bedtools genomecov`
 over the *entire* BAM/bed file once per peak inside a bash while-loop. At
@@ -54,10 +71,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
-from pipeline import load_config  # noqa: E402
-from tss_annotate import read_clustered  # noqa: E402  (shared CSV reader)
+sys.path.insert(0, str(REPO / "scripts"))
+from call_tss import default_fasta, ensure_fai, read_clustered  # noqa: E402
+from paths import (clustered_csv as _clustered_csv,  # noqa: E402
+                   sorted_bam, tts_dir as _tts_dir)
 
 
 class RangeBIT:
@@ -209,29 +228,72 @@ def compute_ratios(peaks: list[tuple[str, float, str]],
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--config", default=str(REPO / "config.yaml"))
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sample", required=True, help="sample name "
+                    "(e.g. R7A); drives auto-derived input/output paths")
+    ap.add_argument("--id", default=None,
+                    help="sample ID (default: --sample)")
+    ap.add_argument("--fasta", default=None,
+                    help="reference FASTA (default: auto-discover "
+                         "input/genome_data/<sample>.fasta)")
+    ap.add_argument("--results", default=str(REPO / "results"),
+                    help="results directory (default: <repo>/results)")
+    ap.add_argument("--peaks-dir", default=None,
+                    help="clustered-peak CSV directory "
+                         "(default: <results>/peak_calling)")
+    ap.add_argument("--bam", default=None,
+                    help="enriched sorted BAM (default: <results>/"
+                         "alignments/BAM_files_<sample>/"
+                         "<sample>_enriched_<id>.sorted.bam)")
+    ap.add_argument("--outdir", default=None,
+                    help="output directory (default: <results>/"
+                         "transcript_boundaries/TTS_<sample>/"
+                         "TTS_<sample>_<id>)")
+    ap.add_argument("--threshold", type=float, default=0.20,
+                    help="keep peaks with coverage drop >= threshold "
+                         "(default: 0.20, config.yaml 'TTS threshold')")
+    ap.add_argument("--upstream", type=int, default=30,
+                    help="BED window upstream of the TTS, bp "
+                         "(default: 30, config.yaml 'TTS sequence "
+                         "extraction.upstream')")
+    ap.add_argument("--downstream", type=int, default=30,
+                    help="BED window downstream of the TTS, bp "
+                         "(default: 30, config.yaml 'TTS sequence "
+                         "extraction.downstream')")
     args = ap.parse_args()
 
-    cfg = load_config(Path(args.config))
-    threshold = float(cfg["TTS threshold"])
-    sample, ident = cfg["Sample name"], cfg["ID"]
-    res = REPO / "results"
-    peaks_dir = res / "peak_calling"
-    tts_dir = res / "transcript_boundaries" / f"TTS_{sample}" / f"TTS_{sample}_{ident}"
-    tts_dir.mkdir(parents=True, exist_ok=True)
+    sample = args.sample
+    ident = args.id or sample
+    res = Path(args.results)
+    peaks_dir = (Path(args.peaks_dir) if args.peaks_dir
+                 else res / "peak_calling")
+    outdir = (Path(args.outdir) if args.outdir
+              else _tts_dir(res, sample, ident))
+    outdir.mkdir(parents=True, exist_ok=True)
 
-    fasta = REPO / cfg["fasta file"]
-    fai = Path(str(fasta) + ".fai")
-    chrom_len = read_fai(fai)
-    bam = res / "alignments" / f"BAM_files_{sample}" / f"{sample}_enriched_{ident}.sorted.bam"
+    fasta = Path(args.fasta) if args.fasta else default_fasta(sample)
+    if not fasta.exists():
+        sys.exit(f"ERROR: FASTA not found: {fasta}")
+    chrom_len = read_fai(ensure_fai(fasta))
+
+    bam = (Path(args.bam) if args.bam
+           else sorted_bam(res, sample, ident, "enriched"))
+    if not bam.exists():
+        sys.exit(f"ERROR: missing input {bam}\n"
+                 f"hint: run readprepmap.py first (it produces the BAMs)")
 
     bed = read_bam_bed(bam)
 
     eff_files: dict[str, Path] = {}
     for sign in ("plus", "minus"):
-        clustered = (peaks_dir / f"{sample}_enriched_{ident}.3end.{sign}"
-                     f".peaks.oracle.narrowPeak.counts.clustered.csv")
+        clustered = _clustered_csv(peaks_dir, sample, ident, "enriched", 3,
+                                   sign)
+        if not clustered.exists():
+            sys.exit(f"ERROR: missing input {clustered}\n"
+                     f"hint: run peaks.py first (it produces the clustered "
+                     f"peak CSVs)")
         rows = read_clustered(clustered)
         # upstream: sort -t',' -k15 -n -u (numeric on decision_v, unique by
         # that key) then skip header; de-dup keeps the first row per value.
@@ -251,19 +313,20 @@ def main() -> int:
         if len(chrom_len) == 1:
             chrom = next(iter(chrom_len))
             lines = compute_ratios(peaks, bed_strand.get(chrom, []),
-                                   chrom_len, sign, threshold)
+                                   chrom_len, sign, args.threshold)
         else:
             lines = _multi_chrom(peaks, bed_strand, chrom_len, sign,
-                                 threshold)
-        out = tts_dir / f"eff_ratios_{sample}_{ident}.{sign}.drop.coverage"
+                                 args.threshold)
+        out = outdir / f"eff_ratios_{sample}_{ident}.{sign}.drop.coverage"
         out.write_text("".join(l + "\n" for l in lines))
         eff_files[sign] = out
-        print(f"[tts] {sign}: {len(lines)} peaks pass drop >= {threshold}")
+        print(f"[tts] {sign}: {len(lines)} peaks pass drop >= "
+              f"{args.threshold}")
 
     # ---- bed files, correction, sequence extraction ------------------------
-    up = cfg["TTS sequence extraction"]["upstream"]
-    down = cfg["TTS sequence extraction"]["downstream"]
-    combined = tts_dir / f"TTS_{sample}_{ident}.bed"
+    up = args.upstream
+    down = args.downstream
+    combined = outdir / f"TTS_{sample}_{ident}.bed"
     with open(combined, "w") as fh:
         for sign, prefix, strand in (("plus", "TTS_POS", "+"),
                                      ("minus", "TTS_NEG", "-")):
@@ -277,7 +340,7 @@ def main() -> int:
                     start, end = P - down, P + up
                 fh.write(f"{chrom}\t{start}\t{end}\t{prefix}_{i}\t0\t{strand}\n")
 
-    corrected = tts_dir / f"TTS_{sample}_{ident}_corrected.bed"
+    corrected = outdir / f"TTS_{sample}_{ident}_corrected.bed"
     with open(combined) as fin, open(corrected, "w") as fout:
         for line in fin:
             parts = line.rstrip("\n").split("\t")
@@ -285,7 +348,7 @@ def main() -> int:
                 parts[1] = "0"
             fout.write("\t".join(parts) + "\n")
 
-    fa_out = tts_dir / f"TTS_seq_{sample}_{ident}.fa.out"
+    fa_out = outdir / f"TTS_seq_{sample}_{ident}.fa.out"
     subprocess.run(
         ["bedtools", "getfasta", "-fi", str(fasta), "-bed", str(corrected),
          "-fo", str(fa_out), "-s", "-name"], check=True)
