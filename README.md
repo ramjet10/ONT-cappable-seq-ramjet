@@ -180,9 +180,10 @@ re-processing anything upstream.
    (see *Transcript annotation*). Pure consumer — no resume state, re-run
    freely.
 6. **`annotate.py`**: maps the transcripts table onto the reference GenBank
-   record and emits the NCBI submission artifact set — annotated `.gbff`,
-   combined GFF3 (RefSeq + predictions), genome FASTA, table2asn `.tbl` and
-   submission notes (see *Genome annotation*). Pure consumer — re-run freely.
+   record and emits the NCBI submission artifact set — annotated `.gb`
+   (transcripts + statistics-named TSS/TTS site annotations), combined GFF3
+   (RefSeq + predictions), genome FASTA, table2asn `.tbl` and submission
+   notes (see *Genome annotation*). Pure consumer — re-run freely.
 
 Outputs land in `results/` (mirroring upstream's layout); per-step logs in
 `results/logs/`, resume state in `results/.pipeline_state/` (stages 1–2) and
@@ -354,7 +355,9 @@ pixi run python annotate.py --sample R7A --id R7A
 # optional: --gbk F --tx F --tss-evidence F --tts-evidence F --ref-gff F
 #           --coding-key mRNA --noncoding-key ncRNA --locus-prefix cappable
 #           --predicted-length 1000 --terminator-window 25 --only-observed
-#           --tx-key KEY   (pin ALL transcripts to one key, disable the split)
+#           --tx-key KEY        (pin ALL transcripts to one key, disable the split)
+#           --site-key KEY      (feature key for the TSS/TTS site annotations)
+#           --site-window 25    (display window for the site features)
 ```
 
 **Inputs.** The reference GenBank flatfile (auto-discovered from
@@ -381,6 +384,27 @@ the `/note` fields (abundance grades); the official RefSeq GFF
   transcript;
 - `tts_only` rows become unlinked terminator annotations;
 - `--only-observed` restricts the output to fully-linked transcripts.
+
+**TSS / TTS site annotations.** Alongside the transcript spans, every unique
+TSS and every unique TTS gets its own standalone site feature (default key
+`misc_feature`, `--site-key`), drawn as a short window centred on the
+decision point (`--site-window`, default 25 bp). Each site feature is
+**named with its evidence statistics** so the most likely sites and their
+relative expression are readable straight from the browser without opening
+the `/note`:
+
+```
+TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<abundance>_rank<rank>
+TTS: tts_<pos>_<status>_drop<drop>_abund<abundance>_rank<rank>
+```
+
+Likelihood = the TSS evidence label / enrichment ratio, or the TTS
+`passed`/`dropped` status and coverage drop; relative expression = the
+abundance grade plus the global rank (rank 1 = most abundant). Evidence
+tables are the primary source, with the transcripts table as fallback;
+missing values render as `NA`. The sites sit *alongside* the
+transcript/terminator features (which are kept), so a browser can filter by
+feature type to compare all sites, all transcripts, or all terminators.
 
 **Coding vs non-coding.** A transcript that overlaps a protein-coding
 sequence (CDS) on the **same strand** contains coding sequence and is
@@ -410,18 +434,19 @@ clamped to the molecule.
 
 | file | contents |
 |---|---|
-| `<sample>_annotated.gb` | reference GenBank + new `mRNA`/`ncRNA`/`regulatory` features (all pre-existing features kept, interleaved by position) — the authoritative artifact |
+| `<sample>_annotated.gb` | reference GenBank + new `mRNA`/`ncRNA`/`regulatory`/`misc_feature` features (all pre-existing features kept, interleaved by position) — the authoritative artifact |
 | `<sample>_annotation.gff` | combined GFF3: official RefSeq track (`source=RefSeq` / `Protein Homology`) + predictions (`source=cappable-seq`) — two toggleable IGV tracks (GFF3 has no native track directive; filter by `source`) |
 | `<sample>_genome.fna` | genome FASTA for submission |
 | `<sample>.tbl` | table2asn feature table (best effort; compound `join()` CDS are skipped with a warning — they are preserved in the `.gb`) |
 | `<sample>_submission_notes.txt` | what was added, evidence summary, NCBI submission checklist |
 
-On the R7A validation data: 12,678 reference features + **3,198 new
-features** = 15,876 (756 observed transcripts from 1,575 linked rows, 2,119
+On the R7A validation data: 12,678 reference features + **6,831 new
+features** = 19,509 (756 observed transcripts from 1,575 linked rows, 2,119
 predicted `tss_only` transcripts, 317 alternative terminators after
-de-duplication, 6 unlinked terminators). The 2,875 transcripts split into
-**2,290 `mRNA`** (coding overlap) and **585 `ncRNA`**. The annotated record
-round-trips through BioPython with all coordinates and qualifiers intact.
+de-duplication, 6 unlinked terminators, plus 2,875 TSS and 758 TTS site
+annotations). The 2,875 transcripts split into **2,290 `mRNA`** (coding
+overlap) and **585 `ncRNA`**. The annotated record round-trips through
+BioPython with all coordinates and qualifiers intact.
 
 ## CLI
 
@@ -460,7 +485,8 @@ python annotate.py --sample S [--id I] [--results DIR]
   [--gbk F] [--tx F] [--tss-evidence F] [--tts-evidence F] [--ref-gff F]
   [--outdir DIR] [--coding-key mRNA] [--noncoding-key ncRNA] [--tx-key KEY]
   [--locus-prefix cappable] [--predicted-length 1000]
-  [--terminator-window 25] [--only-observed]
+  [--terminator-window 25] [--site-key misc_feature] [--site-window 25]
+  [--only-observed]
 ```
 
 ## Deviations from upstream (deliberate)
@@ -509,7 +535,8 @@ the all-peaks evidence tables; `tests/test_transcripts.py` checks the
 read–boundary pairing rule and the transcript annotation table;
 `tests/test_annotate.py` checks the coordinate conversion (0-based BED →
 1-based GenBank/GFF, both strands), the transcript/terminator representation
-rules and the submission writers;
+rules, the statistics-named TSS/TTS site annotations, and the submission
+writers;
 `tests/test_detect_primers.py` checks primer auto-detection;
 `tests/test_param_hash.py` checks the resume hashes of
 `readprepmap.py`/`peaks.py`. `pixi run test` runs them all.

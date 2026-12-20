@@ -40,6 +40,17 @@ ncRNA. No gene wrapper is added (many of these RNAs are non-coding). Override
 the split with --coding-key / --noncoding-key, or pin every transcript to one
 key with --tx-key.
 
+TSS / TTS site annotations: in addition to the transcript spans, every unique
+TSS and every unique TTS gets its own standalone site feature (default key
+'misc_feature', --site-key) shown as a short window (--site-window). Each site
+feature is NAMED with its evidence statistics so sites can be ranked by
+likelihood and relative expression without opening the /note:
+  TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<abundance>_rank<rank>
+  TTS: tts_<pos>_<status>_drop<drop>_abund<abundance>_rank<rank>
+Likelihood = TSS evidence/ratio or TTS status/drop; relative expression =
+abundance + global rank. These sit ALONGSIDE the transcript/terminator
+features (which are kept), so a browser can filter by feature type.
+
 Feature order: the annotated record keeps every pre-existing feature and
 interleaves the new ones by genomic position (source first), not appended at
 the end.
@@ -51,7 +62,8 @@ minus-strand transcript spanning [tts, tss) is written complement(tts+1)..(tss).
 
 Outputs (results/annotation/<sample>/<ident>/):
   * <sample>_annotated.gb        -- reference GenBank + new mRNA/ncRNA / regulatory
-                                    features (all pre-existing features kept)
+                                    / misc_feature (TSS/TTS site) features
+                                    (all pre-existing features kept)
   * <sample>_annotation.gff      -- combined GFF3: official RefSeq track
                                     (source=RefSeq) + predictions (source=
                                     cappable-seq), two toggleable IGV tracks
@@ -93,6 +105,8 @@ PRED_SOURCE = "cappable-seq"     # GFF source column for predicted features
 REF_SOURCE = "RefSeq"            # GFF source for the reference track
 DEFAULT_PRED_LEN = 1000          # bp, tss_only predicted 3' extent
 DEFAULT_TERM_WINDOW = 25         # bp display window for terminator features
+SITE_KEY = "misc_feature"        # TSS/TTS site annotations (--site-key)
+DEFAULT_SITE_WINDOW = 25         # bp display window for TSS/TTS site features
 
 
 # --- coordinate helpers -----------------------------------------------------
@@ -364,14 +378,18 @@ def overlaps_cds(start: int, end: int, strand: int, cds: dict) -> bool:
 def classify_transcripts(preds: list[dict], cds: dict,
                          coding_key: str = "mRNA",
                          noncoding_key: str = "ncRNA",
-                         force_key: str = None) -> None:
+                         force_key: str = None,
+                         site_key: str = SITE_KEY) -> None:
     """Set p["type"] (and p["coding"]) for every prediction (in place).
 
     force_key (e.g. --tx-key) pins every transcript to one key and disables
-    the coding/non-coding split.
+    the coding/non-coding split. TSS/TTS site features get site_key.
     """
     for p in preds:
-        if p["is_term"]:
+        if p["kind"] in ("tss_site", "tts_site"):
+            p["type"] = site_key
+            p["coding"] = None
+        elif p["is_term"]:
             p["type"] = TERM_KEY
             p["coding"] = None
         elif force_key:
@@ -381,6 +399,114 @@ def classify_transcripts(preds: list[dict], cds: dict,
             ov = overlaps_cds(p["start_0"], p["end_0"], p["loc"].strand, cds)
             p["coding"] = ov
             p["type"] = coding_key if ov else noncoding_key
+
+
+# --- TSS / TTS site annotations --------------------------------------------
+# Standalone site features (misc_feature) for every unique TSS and TTS, named
+# with their evidence statistics so sites can be ranked by likelihood (TSS
+# evidence/ratio, TTS status/drop) and relative expression (abundance, rank).
+
+def _fmt(v, fmt: str = "%g") -> str:
+    """Format an optional numeric for a feature name; 'NA' when absent."""
+    if v is None or v == "" or v == "NA":
+        return "NA"
+    try:
+        return fmt % float(v)
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _pick(ev: dict, r: dict, ev_key: str, r_key: str):
+    """First present value from the evidence row, else the transcripts row."""
+    if ev:
+        v = ev.get(ev_key)
+        if v not in (None, "", "NA"):
+            return v
+    return r.get(r_key, "")
+
+
+def _tss_stats(r: dict, ev: dict) -> dict:
+    ev = ev or {}
+    return {
+        "evidence": _pick(ev, r, "evidence", "tss_evidence") or "NA",
+        "ratio": _fmt(_pick(ev, r, "ratio", "tss_ratio")),
+        "abundance": _fmt(ev.get("abundance_rel")),
+        "rank": _fmt(_pick(ev, r, "rank", "tss_rank"), "%d"),
+        "rpm": _fmt(_pick(ev, r, "rpm_enriched", "tss_rpm_enriched")),
+    }
+
+
+def _tts_stats(r: dict, ev: dict) -> dict:
+    ev = ev or {}
+    return {
+        "status": _pick(ev, r, "status", "tts_status") or "NA",
+        "drop": _fmt(_pick(ev, r, "drop", "tts_drop")),
+        "abundance": _fmt(ev.get("abundance_rel")),
+        "rank": _fmt(_pick(ev, r, "rank", "tts_rank"), "%d"),
+        "rpm": _fmt(_pick(ev, r, "rpm_enriched", "tts_rpm_enriched")),
+    }
+
+
+def build_site_predictions(rows: list[dict], tss_ev: dict, tts_ev: dict,
+                           args, genome_len: int):
+    """One misc_feature per unique TSS and TTS, named with its statistics.
+
+    Sites are deduplicated by (chr, strand, position); the first row that
+    references a site supplies its transcripts-table fallback statistics (the
+    evidence tables are the primary source and are position-keyed).
+    """
+    if args.only_observed:
+        rows = [r for r in rows if r["linkage"] == "observed"]
+    preds: list[dict] = []
+    seen_tss: set = set()
+    seen_tts: set = set()
+    for r in rows:
+        chrom, strand = r["chr"], r["strand"]
+        if r.get("tss"):
+            pos = int(float(r["tss"]))
+            key = (chrom, strand, pos)
+            if key not in seen_tss:
+                seen_tss.add(key)
+                ev = (tss_ev or {}).get(key)
+                loc = term_location(pos, strand, args.site_window, genome_len)
+                s = _tss_stats(r, ev)
+                preds.append({
+                    "kind": "tss_site", "chr": chrom, "strand": strand,
+                    "loc": loc, "start_0": loc.start, "end_0": loc.end,
+                    "name": (f"tss_{pos}_{s['evidence']}_ratio{s['ratio']}"
+                             f"_abund{s['abundance']}_rank{s['rank']}"),
+                    "note": ("; ".join([
+                        f"cappable-seq transcription start site (TSS={pos})",
+                        f"evidence={s['evidence']}", f"ratio={s['ratio']}",
+                        f"abundance={s['abundance']}", f"rank={s['rank']}",
+                        f"rpm={s['rpm']}",
+                        "inference=ONT cappable-seq TSS/TTS mapping"])),
+                    "is_term": False, "linkage": r.get("linkage", ""),
+                })
+        if r.get("tts"):
+            pos = int(float(r["tts"]))
+            key = (chrom, strand, pos)
+            if key not in seen_tts:
+                seen_tts.add(key)
+                ev = (tts_ev or {}).get(key)
+                loc = term_location(pos, strand, args.site_window, genome_len)
+                s = _tts_stats(r, ev)
+                preds.append({
+                    "kind": "tts_site", "chr": chrom, "strand": strand,
+                    "loc": loc, "start_0": loc.start, "end_0": loc.end,
+                    "name": (f"tts_{pos}_{s['status']}_drop{s['drop']}"
+                             f"_abund{s['abundance']}_rank{s['rank']}"),
+                    "note": ("; ".join([
+                        f"cappable-seq transcription terminator site (TTS={pos})",
+                        f"status={s['status']}", f"drop={s['drop']}",
+                        f"abundance={s['abundance']}", f"rank={s['rank']}",
+                        f"rpm={s['rpm']}",
+                        "inference=ONT cappable-seq TSS/TTS mapping"])),
+                    "is_term": False, "linkage": r.get("linkage", ""),
+                })
+    preds.sort(key=lambda p: (p["chr"], p["strand"], p["start_0"], p["end_0"],
+                              p["kind"], p["name"]))
+    return preds
 
 
 # --- output writers ---------------------------------------------------------
@@ -499,6 +625,8 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         f"{args.predicted_length} bp): {counts.get('tx_pred', 0)}",
         f"  terminators (alternative, non-top-hit): {counts.get('term_alt', 0)}",
         f"  terminators (no linked TSS, tts_only): {counts.get('term_no_tss', 0)}",
+        f"  TSS sites ({args.site_key}): {counts.get('tss_site', 0)}",
+        f"  TTS sites ({args.site_key}): {counts.get('tts_site', 0)}",
         f"  total new features: {len(preds)}",
         "",
         "Transcript feature keys (one transcript per TSS; the top-hit",
@@ -517,6 +645,13 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         "                   non-top-hit and unlinked terminators carry their",
         "                   evidence values (drop / spanning reads / RPM / rank)",
         "                   in the feature name and /note.",
+        f"  TSS/TTS sites-> '{args.site_key}' features, one per unique TSS / TTS",
+        f"                   (window --site-window {args.site_window} bp), each",
+        "                   NAMED with its statistics so sites can be ranked:",
+        "                     TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<ab>_rank<rank>",
+        "                     TTS: tts_<pos>_<status>_drop<drop>_abund<ab>_rank<rank>",
+        "                   (likelihood = TSS evidence/ratio or TTS status/drop;",
+        "                    relative expression = abundance + global rank).",
         "  locus_tags    -> "
         f"{args.locus_prefix}_{args.sample}_<NNNNN> (unique, genomic order).",
         "  feature order -> features are interleaved by genomic position",
@@ -629,6 +764,13 @@ def main() -> int:
     ap.add_argument("--tx-key", dest="tx_key", default=TX_KEY,
                     help="pin ALL transcripts to this one feature key, "
                          "disabling the mRNA/ncRNA split (default: auto)")
+    ap.add_argument("--site-key", dest="site_key", default=SITE_KEY,
+                    help=f"feature key for the standalone TSS/TTS site "
+                         f"annotations (default: {SITE_KEY})")
+    ap.add_argument("--site-window", dest="site_window", type=int,
+                    default=DEFAULT_SITE_WINDOW,
+                    help="display window (bp) for TSS/TTS site features "
+                         f"(default: {DEFAULT_SITE_WINDOW})")
     ap.add_argument("--locus-prefix", dest="locus_prefix", default="cappable",
                     help="locus_tag prefix (default: cappable -> "
                          "cappable_<sample>_<NNNNN>)")
@@ -686,13 +828,22 @@ def main() -> int:
 
     # --- build + tag + classify predictions --------------------------------
     preds = build_predictions(rows, tss_ev, tts_ev, args, genome_len)
+    site_preds = build_site_predictions(rows, tss_ev, tts_ev, args, genome_len)
+    preds = preds + site_preds
+    preds.sort(key=lambda p: (p["chr"], p["strand"], p["start_0"], p["end_0"],
+                              p["kind"], p["name"]))
     assign_locus_tags(preds, args.locus_prefix, sample)
     cds = collect_cds_intervals(rec)
     classify_transcripts(preds, cds, coding_key=args.coding_key,
-                         noncoding_key=args.noncoding_key, force_key=args.tx_key)
+                         noncoding_key=args.noncoding_key, force_key=args.tx_key,
+                         site_key=args.site_key)
     counts = defaultdict(int)
     for p in preds:
-        if p["is_term"]:
+        if p["kind"] == "tss_site":
+            counts["tss_site"] += 1
+        elif p["kind"] == "tts_site":
+            counts["tts_site"] += 1
+        elif p["is_term"]:
             counts["term_alt" if "alternative" in p["note"] else "term_no_tss"] += 1
         else:
             counts[p["type"]] += 1
@@ -700,7 +851,10 @@ def main() -> int:
     print(f"[ann] predictions: {counts['tx_observed']} observed transcripts, "
           f"{counts['tx_pred']} predicted (tss_only), "
           f"{counts['term_alt']} alt terminators, "
-          f"{counts['term_no_tss']} unlinked terminators -> {len(preds)} features")
+          f"{counts['term_no_tss']} unlinked terminators -> "
+          f"{len(preds) - counts['tss_site'] - counts['tts_site']} features")
+    print(f"[ann] site annotations: {counts['tss_site']} TSS sites, "
+          f"{counts['tts_site']} TTS sites ({args.site_key})")
     if not args.tx_key:
         print(f"[ann] transcript keys: {counts.get(args.coding_key, 0)} "
               f"'{args.coding_key}' (coding overlap) / "

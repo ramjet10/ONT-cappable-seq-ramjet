@@ -57,7 +57,8 @@ def tx_row(tss, tts, strand="plus", chr_="chr1", linkage="observed",
 
 def make_args(**kw):
     base = dict(only_observed=False, predicted_length=1000, term_window=25,
-                tx_key="ncRNA", locus_prefix="cappable")
+                tx_key="ncRNA", locus_prefix="cappable",
+                site_key="misc_feature", site_window=25)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -269,6 +270,120 @@ def test_classify_terminator_keeps_regulatory():
     annotate.assign_locus_tags(preds, "cap", "S1")
     annotate.classify_transcripts(preds, {1: [(0, 1000)], -1: []})
     assert preds[0]["is_term"] and preds[0]["type"] == "regulatory"
+
+
+# --- TSS / TTS site annotations --------------------------------------------
+
+def test_site_predictions_one_per_unique_position():
+    # TSS 100 shared by two transcripts, TTS 200/300 distinct -> 2 tss? no:
+    # TSS 100 dedups to ONE site; TTS 200 and 300 are two sites.
+    rows = [tx_row(100, 200, spanning="9"),
+            tx_row(100, 300, spanning="4")]
+    preds = annotate.build_site_predictions(rows, {}, {}, make_args(), 10_000)
+    tss_sites = [p for p in preds if p["kind"] == "tss_site"]
+    tts_sites = [p for p in preds if p["kind"] == "tts_site"]
+    assert len(tss_sites) == 1 and tss_sites[0]["start_0"] <= 100 < tss_sites[0]["end_0"]
+    assert len(tts_sites) == 2
+    assert sorted(p["start_0"] for p in tts_sites) == [188, 288]  # 25bp windows
+
+
+def test_site_name_format_tss_and_tts():
+    rows = [tx_row(100, 200, spanning="9", tss_evidence="enriched",
+                   tss_ratio="5.3", tss_rank="42",
+                   tts_status="passed", tts_drop="0.37", tts_rank="7")]
+    preds = annotate.build_site_predictions(rows, {}, {}, make_args(), 10_000)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    tts_p = [p for p in preds if p["kind"] == "tts_site"][0]
+    assert tss["name"] == "tss_100_enriched_ratio5.3_abundNA_rank42"
+    assert tts_p["name"] == "tts_200_passed_drop0.37_abundNA_rank7"
+    assert "evidence=enriched" in tss["note"] and "ratio=5.3" in tss["note"]
+    assert "status=passed" in tts_p["note"] and "drop=0.37" in tts_p["note"]
+
+
+def test_site_evidence_table_is_primary():
+    # evidence-table values must win over transcripts-table fallbacks
+    rows = [tx_row(100, 200, spanning="9", tss_evidence="stale",
+                   tss_ratio="1.1", tss_rank="999")]
+    tss_ev = {("chr1", "plus", 100): {
+        "evidence": "enriched", "ratio": "5.3", "abundance_rel": "0.002",
+        "rank": "42", "rpm_enriched": "38.5"}}
+    preds = annotate.build_site_predictions(rows, tss_ev, {}, make_args(), 10_000)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    assert tss["name"] == "tss_100_enriched_ratio5.3_abund0.002_rank42"
+    assert "abundance=0.002" in tss["note"] and "rpm=38.5" in tss["note"]
+
+
+def test_site_tts_uses_evidence_table():
+    rows = [tx_row(None, 400, linkage="tts_only", spanning="0")]
+    tts_ev = {("chr1", "plus", 400): {
+        "status": "passed", "drop": "0.25", "abundance_rel": "0.01",
+        "rank": "5", "rpm_enriched": "170.0"}}
+    preds = annotate.build_site_predictions(rows, {}, tts_ev, make_args(), 10_000)
+    tts_p = [p for p in preds if p["kind"] == "tts_site"][0]
+    assert tts_p["name"] == "tts_400_passed_drop0.25_abund0.01_rank5"
+
+
+def test_site_missing_stats_render_na():
+    rows = [tx_row(100, 200, spanning="9")]   # no evidence columns at all
+    preds = annotate.build_site_predictions(rows, {}, {}, make_args(), 10_000)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    tts_p = [p for p in preds if p["kind"] == "tts_site"][0]
+    assert tss["name"] == "tss_100_NA_ratioNA_abundNA_rankNA"
+    assert tts_p["name"] == "tts_200_NA_dropNA_abundNA_rankNA"
+
+
+def test_site_only_observed_filter():
+    rows = [tx_row(100, 200, linkage="observed", spanning="5"),
+            tx_row(300, None, linkage="tss_only", spanning="0"),
+            tx_row(None, 400, linkage="tts_only", spanning="0")]
+    preds = annotate.build_site_predictions(
+        rows, {}, {}, make_args(only_observed=True), 10_000)
+    assert len(preds) == 2                     # TSS 100 + TTS 200 only
+    kinds = sorted(p["kind"] for p in preds)
+    assert kinds == ["tss_site", "tts_site"]
+
+
+def test_site_window_custom():
+    rows = [tx_row(100, 200, spanning="5")]
+    preds = annotate.build_site_predictions(
+        rows, {}, {}, make_args(site_window=51), 10_000)
+    for p in preds:
+        assert p["end_0"] - p["start_0"] == 51
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    assert tss["start_0"] == 100 - 51 // 2     # centred on the decision point
+
+
+def test_classify_sites_get_site_key():
+    rows = [tx_row(100, 200, spanning="5")]
+    preds = annotate.build_predictions(rows, {}, {}, make_args(), 10_000)
+    preds += annotate.build_site_predictions(rows, {}, {}, make_args(), 10_000)
+    annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {1: [(150, 300)], -1: []},
+                                  site_key="misc_feature")
+    sites = [p for p in preds if p["kind"] in ("tss_site", "tts_site")]
+    assert all(p["type"] == "misc_feature" and p["coding"] is None
+               for p in sites)
+    tx = [p for p in preds if p["kind"] == "tx"][0]
+    assert tx["type"] == "mRNA"                # sites do not affect the split
+
+
+def test_site_features_in_combined_gff():
+    rows = [tx_row(100, 200, spanning="5")]
+    preds = annotate.build_predictions(rows, {}, {}, make_args(), 1000)
+    preds += annotate.build_site_predictions(rows, {}, {}, make_args(), 1000)
+    annotate.assign_locus_tags(preds, "cap", "S1")
+    annotate.classify_transcripts(preds, {})
+    rec = make_record(1000)
+    out = REPO / "tests" / "_tmp_sites.gff"
+    try:
+        annotate.write_combined_gff(None, preds, rec, out)
+        lines = out.read_text().splitlines()
+        site_lines = [l for l in lines if "misc_feature" in l]
+        assert len(site_lines) == 2            # one TSS + one TTS site
+        assert any("Name=tss_100" in l for l in site_lines)
+        assert any("Name=tts_200" in l for l in site_lines)
+    finally:
+        out.unlink(missing_ok=True)
 
 
 # --- feature ordering ------------------------------------------------------
