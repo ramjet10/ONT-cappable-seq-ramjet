@@ -8,6 +8,17 @@ parameters (cluster width, minimum coverage) are CLI flags with defaults
 matching the upstream paper (width 15/30, min coverage 25/25/2/5), so
 re-tuning is just a flag + re-run.
 
+One deliberate deviation: the enriched 3' (TTS) minimum-coverage default is
+10, not the upstream 25. 3'-end coverage is intrinsically sparser than 5'
+(ONT reads truncate before reaching a true terminator), so the symmetric 25/25
+gate discards real low-coverage terminators and their transcripts can never be
+linked. On R7A, lowering the 3' gate 25 -> 10 nearly doubles the read-confirmed
+transcripts (756 -> 1,413 distinct TSSs); the recovered transcripts overlap
+RefSeq CDS at 83% (vs 55% for the cov>=25 set) and carry higher TSS
+enrichment, so they are real, mostly-coding RNAs -- not noise. Candidates are
+never dropped: call_tts.py still labels every 3' end passed/dropped by its
+coverage-drop signature, so the strict set stays selectable downstream.
+
 Per (end, condition, strand) chain the work is:
 
   bedtools genomecov -ibam BAM -bga -{5,3} -strand +/-
@@ -132,8 +143,10 @@ def main() -> int:
                     help="3' end peak cluster width (default: 30)")
     ap.add_argument("--min-cov-enriched-tss", type=int, default=25,
                     help="min coverage, enriched 5' peaks (default: 25)")
-    ap.add_argument("--min-cov-enriched-tts", type=int, default=25,
-                    help="min coverage, enriched 3' peaks (default: 25)")
+    ap.add_argument("--min-cov-enriched-tts", type=int, default=10,
+                    help="min coverage, enriched 3' peaks (default: 10; see "
+                         "module docstring for why this is below the "
+                         "upstream 25)")
     ap.add_argument("--min-cov-control-tss", type=int, default=2,
                     help="min coverage, control 5' peaks (default: 2)")
     ap.add_argument("--min-cov-control-tts", type=int, default=5,

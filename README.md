@@ -144,13 +144,25 @@ check on its own:
 pixi run python scripts/detect_primers.py --fastq input/fastq_data/R7A_enrich_notrim_sup.fastq
 ```
 
-`peaks.py` (stage 2) — peak-calling parameters, defaults = upstream paper:
+`peaks.py` (stage 2) — peak-calling parameters (defaults = upstream paper,
+except the enriched 3′ gate, see note below):
 
 | flag | default |
 |---|---|
 | `--cluster-width-tss` / `--cluster-width-tts` | 15 / 30 |
-| `--min-cov-enriched-tss` / `--min-cov-enriched-tts` | 25 / 25 |
+| `--min-cov-enriched-tss` / `--min-cov-enriched-tts` | 25 / **10** |
 | `--min-cov-control-tss` / `--min-cov-control-tts` | 2 / 5 |
+
+> **Why the 3′ gate is 10, not the upstream 25.** 3′-end coverage is intrinsically
+> sparser than 5′ (ONT reads truncate before reaching a true terminator), so the
+> symmetric 25/25 gate discards real low-coverage terminators and those
+> transcripts can never be linked. On R7A, lowering the enriched 3′ gate
+> 25 → 10 nearly doubles the read-confirmed transcripts (756 → 1,413 distinct
+> TSSs); the recovered transcripts overlap RefSeq CDS at 83% (vs 55% for the
+> cov ≥ 25 set) and carry higher TSS enrichment, so they are real, mostly-coding
+> RNAs — not noise. Nothing is discarded: `call_tts.py` still labels every 3′ end
+> `passed`/`dropped` by its coverage-drop signature, so the strict set stays
+> selectable downstream.
 
 TSS/TTS tuning lives in the CLI flags of `call_tss.py` / `call_tts.py`
 (see *Re-tuning* below), so annotation can be iterated freely without
@@ -463,7 +475,7 @@ python readprepmap.py run --sample S --fasta F --enriched E --control C
 
 python peaks.py --sample S [--id I]
   [--cluster-width-tss 15] [--cluster-width-tts 30]
-  [--min-cov-enriched-tss 25] [--min-cov-enriched-tts 25]
+  [--min-cov-enriched-tss 25] [--min-cov-enriched-tts 10]
   [--min-cov-control-tss 2] [--min-cov-control-tts 5]
   --only CHAIN[,CHAIN...] / --force / --dry-run / --list
   --jobs N / --retries N / --keep-scratch
