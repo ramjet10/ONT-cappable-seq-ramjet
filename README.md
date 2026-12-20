@@ -56,10 +56,12 @@ Consequences for interpretation:
   total-mapped-reads normalization shared with the upstream method.
 
 Validation data: *Mesorhizobium japonicum* R7A (single-chromosome genome
-`NZ_CP051772.1`), 3.51M enriched reads vs 12.5M control reads; full pipeline
-~26 min on 32 cores. The pipeline is organism-agnostic, but the peak-calling
-defaults (cluster widths, min-cov gates) reflect bacterial-scale depth and
-may need retuning for eukaryotic or lower-depth data.
+`NZ_CP051772.1`), run at two depths — 3.51M enriched vs 12.5M control reads
+(`--id R7A`, ~26 min on 32 cores) and 3.01M enriched vs 9.42M control reads
+(`--id R7A_all`, deeper 5′ coverage: 14,790 TSS candidates vs 9,482). The
+pipeline is organism-agnostic, but the peak-calling defaults (cluster widths,
+min-cov gates) reflect bacterial-scale depth and may need retuning for
+eukaryotic or lower-depth data.
 
 ## Quick start
 
@@ -402,6 +404,8 @@ pixi run python annotate.py --sample R7A --id R7A
 #           --tx-key KEY        (pin ALL transcripts to one key, disable the split)
 #           --site-key KEY      (feature key for the TSS/TTS site annotations)
 #           --site-window 25    (display window for the site features)
+#           --keep-all-transcripts (disable transcript-noise reduction)
+#           --min-tx-5p N       (drop predicted transcripts below N 5'-end reads)
 ```
 
 **Inputs.** The reference GenBank flatfile (auto-discovered from
@@ -466,6 +470,31 @@ non-coding. The keys are configurable (`--coding-key` / `--noncoding-key`),
 and `--tx-key KEY` pins every transcript to a single key if you prefer not to
 split.
 
+**Transcript-noise reduction (annotation layer only).** Overlapping
+`mRNA`/`ncRNA` predictions pile up where several TSSs share one terminator or
+several transcripts overlap the same CDS. Four non-arbitrary rules suppress
+the redundancy *in the annotation only* — the evidence CSVs stay exhaustive,
+terminator and site features are never dropped, and `--keep-all-transcripts`
+restores the full view:
+
+- **Rule A (re-key).** A transcript that overlaps a same-strand CDS but
+  contains **none** of its start codons cannot be that CDS's mRNA (its TSS sits
+  inside the CDS, past the ATG). It is re-keyed `mRNA` → `ncRNA` with an
+  explanatory note — *not* deleted, so the strongest signal in a pile-up stays
+  visible instead of being replaced by a weaker internal-start candidate.
+- **Rule B (collapse).** Transcripts sharing a `(chromosome, strand, TTS)` or a
+  fully-covered CDS are redundant. One representative is kept per cluster — a
+  start-codon-containing transcript first (so a valid mRNA is never collapsed
+  away by a stronger internal-start transcript), then the strongest TSS
+  abundance (RPM), then the 5′-most TSS, then the most spanning reads — and the
+  rest are dropped from the annotation.
+- **Lever 1 (flag).** Survivors whose TSS is not enriched (ratio < 1) carry a
+  `FLAG=not_enriched` note. They are *kept*, because the ratio depends on
+  control-library normalization that may not transfer across libraries.
+- **Lever 2 (drop, opt-in).** `--min-tx-5p N` drops predicted (`tss_only`)
+  transcripts with fewer than *N* 5′-end reads. Default `0` (disabled), so weak
+  regions keep all their predictions.
+
 Every feature's `/note` (GenBank) / `note` + `Name` (GFF) carries the full
 weight of evidence joined in by stage 5: TSS enrichment label, ratio,
 abundance grade and rank; TTS drop, status, RPM and rank; spanning and
@@ -491,16 +520,26 @@ clamped to the molecule.
 | `<sample>.tbl` | table2asn feature table (best effort; compound `join()` CDS are skipped with a warning — they are preserved in the `.gb`) |
 | `<sample>_submission_notes.txt` | what was added, evidence summary, NCBI submission checklist |
 
-On the R7A validation data: 12,678 reference features + **21,978 new
-features** = 34,656 (2,297 observed transcripts from 4,589 linked TSS–TTS
-rows, 7,164 predicted `tss_only` transcripts, 1,042 alternative terminators
-after de-duplication, 5 unlinked terminators, plus 9,461 TSS and 2,009 TTS
-site annotations). The 9,461 transcripts split into **6,737 `mRNA`** (coding
-overlap) and **2,724 `ncRNA`**. The 5′-most anchor gives every TSS a measured
-confidence window: 81% come out **tight** (1–2 bp), 18% moderate, <1% diffuse
-(at the 25 bp cap), and 91% of the 9,482 candidate TSSs show enrichment (ratio
-> 1, or no control peak to compare against). The annotated record round-trips
-through BioPython with all coordinates and qualifiers intact.
+On the R7A validation data (`--id R7A`): 12,678 reference features + **20,651
+new features** = 33,329 — 1,359 observed transcripts (from 4,589 linked TSS–TTS
+rows), 6,775 predicted `tss_only` transcripts, 1,042 alternative terminators
+after de-duplication, 5 unlinked terminators, plus 9,461 TSS and 2,009 TTS site
+annotations. Noise reduction re-keyed 1,411 transcripts `mRNA`→`ncRNA` (Rule A)
+and collapsed 830 redundant clusters, dropping 1,327 of the 9,461 pre-collapse
+transcripts (2,297 observed / 7,164 predicted; 6,737 `mRNA` / 2,724 `ncRNA`),
+leaving **4,562 `mRNA`** (contain a CDS start codon) and **3,572 `ncRNA`**; 682
+survivors carry a `FLAG=not_enriched` note (Lever 1). The 5′-most anchor gives
+every TSS a measured confidence window: 81% come out **tight** (1–2 bp), 18%
+moderate, <1% diffuse (at the 25 bp cap), and 91% of the 9,482 candidate TSSs
+show enrichment (ratio > 1, or no control peak to compare against). The
+annotated record round-trips through BioPython with all coordinates and
+qualifiers intact.
+
+The deeper `R7A_all` run (14,790 candidate TSSs, 19,102 transcript rows)
+behaves the same way: 44,898 features after Rule A re-keyed 3,028 transcripts
+and Rule B collapsed 1,516 clusters (2,708 dropped from 14,710), leaving 12,002
+transcripts (**5,798 `mRNA`** / **6,204 `ncRNA`**) plus 14,710 TSS and 3,535 TTS
+site annotations; 87.8% of candidate TSSs show enrichment.
 
 ## CLI
 

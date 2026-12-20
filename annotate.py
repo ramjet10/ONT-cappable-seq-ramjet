@@ -40,6 +40,27 @@ ncRNA. No gene wrapper is added (many of these RNAs are non-coding). Override
 the split with --coding-key / --noncoding-key, or pin every transcript to one
 key with --tx-key.
 
+Transcript-noise reduction (annotation layer only): overlapping mRNA/ncRNA
+predictions pile up where several TSSs share a terminator or transcripts
+overlap the same CDS. Four non-arbitrary rules suppress the redundancy
+without destroying evidence -- the evidence CSVs stay exhaustive, and
+--keep-all-transcripts restores the full view:
+  * Rule A (re-key): a transcript that overlaps a same-strand CDS but contains
+    NONE of its start codons cannot be that CDS's mRNA (its TSS sits inside
+    the CDS, past the ATG). It is re-keyed mRNA -> ncRNA with an explanatory
+    note -- not deleted, so strong signals stay visible.
+  * Rule B (collapse): transcripts sharing a (chromosome, strand, TTS) or a
+    fully-covered CDS are redundant. One representative per cluster is kept --
+    a start-codon-containing transcript first, then the strongest TSS abundance
+    (rpm), then the 5'-most TSS, then the most spanning reads -- and the rest
+    are dropped from the annotation.
+  * Lever 1 (flag): survivors whose TSS is not enriched (ratio < 1) carry a
+    FLAG note; they are kept because the ratio depends on control-library
+    normalization, which may not transfer across libraries.
+  * Lever 2 (drop): --min-tx-5p drops the weakest predicted (tss_only)
+    transcripts by 5'-end read count (default 0 = disabled, so weak regions
+    keep their predictions).
+
 TSS / TTS site annotations: in addition to the transcript spans, every unique
 TSS and every unique TTS gets its own standalone site feature (default key
 'misc_feature', --site-key). A TSS site spans the measured 5' confidence window
@@ -169,6 +190,22 @@ def fnum(row: dict, key: str, fmt: str = "%g") -> str:
         return fmt % float(v)
     except ValueError:
         return str(v)
+
+
+def _int_or_zero(v) -> int:
+    """int(float(v)) with a 0 fallback for missing/NA values."""
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fnum_or_none(v):
+    """float(v) or None for missing/NA values."""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 # --- GFF3 attribute escaping ------------------------------------------------
@@ -303,6 +340,12 @@ def build_predictions(rows: list[dict], tss_ev: dict, tts_ev: dict, args,
             "note": _tx_note(top, tss_ev, "observed"),
             "name": f"tx_{tss}_span{top['spanning_reads']}",
             "is_term": False, "linkage": "observed",
+            # fields consumed by apply_noise_reduction (annotation layer only)
+            "tss": t1, "tts": t2,
+            "span": _int_or_zero(top.get("spanning_reads")),
+            "five_prime": _int_or_zero(top.get("tss_5prime_reads")),
+            "tss_rpm": _fnum_or_none(top.get("tss_rpm_enriched")),
+            "tss_evidence": top.get("tss_evidence", ""),
         })
         for r in grp[1:]:                  # non-top-hit terminators
             add_term(r, "alt")
@@ -324,6 +367,12 @@ def build_predictions(rows: list[dict], tss_ev: dict, tts_ev: dict, args,
                 "note": _tx_note(r, tss_ev, "tss_only"),
                 "name": f"tx_{tss}_predicted",
                 "is_term": False, "linkage": "tss_only",
+                # fields consumed by apply_noise_reduction (annotation layer only)
+                "tss": tss, "tts": None,
+                "span": 0,
+                "five_prime": _int_or_zero(r.get("tss_5prime_reads")),
+                "tss_rpm": _fnum_or_none(r.get("tss_rpm_enriched")),
+                "tss_evidence": r.get("tss_evidence", ""),
             })
         elif link == "tts_only":
             add_term(r, "no_tss")
@@ -402,6 +451,165 @@ def classify_transcripts(preds: list[dict], cds: dict,
             ov = overlaps_cds(p["start_0"], p["end_0"], p["loc"].strand, cds)
             p["coding"] = ov
             p["type"] = coding_key if ov else noncoding_key
+
+
+# --- transcript-noise reduction (annotation layer only) --------------------
+# Overlapping mRNA/ncRNA predictions pile up where several TSSs share a
+# terminator or one CDS. These rules reduce the ANNOTATION (what IGV shows);
+# the upstream evidence CSVs stay exhaustive, so nothing is ever destroyed and
+# --keep-all-transcripts restores the unfiltered view.
+#
+#   Rule A (re-key)   : a transcript that overlaps a same-strand CDS but
+#                       contains NONE of its start codons cannot be that CDS's
+#                       mRNA -> re-key mRNA->ncRNA + note (kept, not dropped).
+#   Rule B (collapse) : transcripts sharing a (chr, strand, TTS) or a
+#                       fully-covered CDS are redundant. Keep one representative
+#                       -- a start-codon-containing transcript first, then the
+#                       strongest TSS abundance (rpm), 5'-most TSS, most
+#                       spanning reads -- and drop the rest from the annotation.
+#   Lever 1 (flag)    : survivors whose TSS is not_enriched (ratio < 1) get a
+#                       background flag (kept: ratio depends on control-library
+#                       normalization, which may not transfer across libraries).
+#   Lever 2 (drop)    : tss_only transcripts with fewer than --min-tx-5p 5'-end
+#                       reads are dropped (0 = disabled; protects weak regions).
+
+def _overlapping_cds(start: int, end: int, strand: int, cds: dict) -> list:
+    """Same-strand CDS intervals (cs, ce) overlapping [start, end) by >=1 bp."""
+    return [(cs, ce) for cs, ce in cds.get(strand, ())
+            if cs < end and start < ce]
+
+
+def _contains_cds_start(start: int, end: int, strand: int, ov: list) -> bool:
+    """True if [start, end) contains the start codon of any CDS in ov.
+
+    Plus strand: the ATG is at the CDS start (cs), so the transcript must begin
+    at/above it (start <= cs). Minus strand: the ATG is at the CDS end (ce-1),
+    so the transcript must end at/below it (end >= ce).
+    """
+    for cs, ce in ov:
+        if strand == 1:
+            if start <= cs:
+                return True
+        else:
+            if end >= ce:
+                return True
+    return False
+
+
+def apply_noise_reduction(preds: list, tss_ev: dict, cds: dict, args) -> dict:
+    """Apply the transcript-noise rules in place; return a stats dict.
+
+    Mutates p["type"]/p["note"] (Rule A, Lever 1) and sets p["dropped"]
+    (Rule B, Lever 2). Only transcripts (kind == "tx") are touched; terminators
+    and TSS/TTS site features are always preserved.
+    """
+    stats = defaultdict(int)
+    if getattr(args, "keep_all", False):
+        return stats
+    tx = [p for p in preds if p["kind"] == "tx"]
+
+    # --- per-transcript geometry + evidence (for all rules) ---------------
+    for p in tx:
+        istrand = p["loc"].strand                     # +1 / -1
+        ov = _overlapping_cds(p["start_0"], p["end_0"], istrand, cds)
+        p["_ov_cds"] = ov
+        p["_has_atg"] = _contains_cds_start(p["start_0"], p["end_0"],
+                                            istrand, ov)
+        # TSS abundance: prefer the row-joined rpm, fall back to the evidence
+        # table (keyed by chr/strand/TSS position).
+        rpm = p.get("tss_rpm")
+        if rpm is None and p.get("tss") is not None and tss_ev:
+            ev_row = tss_ev.get((p["chr"], p["strand"], p["tss"])) or {}
+            rpm = _fnum_or_none(ev_row.get("rpm_enriched"))
+        p["_rpm"] = rpm
+        ev = p.get("tss_evidence", "")
+        if not ev and p.get("tss") is not None and tss_ev:
+            ev = (tss_ev.get((p["chr"], p["strand"], p["tss"])) or {}).get(
+                "evidence", "")
+        p["_ev"] = ev
+
+    # --- Rule A: re-key mRNAs that contain no CDS start codon --------------
+    if not args.tx_key:
+        for p in tx:
+            if (p["type"] == args.coding_key and p["_ov_cds"]
+                    and not p["_has_atg"]):
+                p["type"] = args.noncoding_key
+                p["note"] += ("; TSS inside overlapping CDS but no start codon "
+                              "contained; truncated/alt-TSS candidate, not that "
+                              "CDS's mRNA")
+                stats["rule_a_rekeyed"] += 1
+
+    # --- Rule B: collapse redundant transcripts (shared TTS / shared CDS) --
+    # Union-find over transcript indices: same (chr, strand, TTS) or same
+    # fully-covered CDS links two transcripts.
+    parent = list(range(len(tx)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    tts_groups: dict = defaultdict(list)
+    fullcds_groups: dict = defaultdict(list)
+    for i, p in enumerate(tx):
+        if p.get("tts") is not None:
+            tts_groups[(p["chr"], p["strand"], p["tts"])].append(i)
+        for cs, ce in p["_ov_cds"]:
+            if p["start_0"] <= cs and p["end_0"] >= ce:   # fully covers CDS
+                fullcds_groups[(p["chr"], p["loc"].strand, cs, ce)].append(i)
+    for groups in (tts_groups, fullcds_groups):
+        for grp in groups.values():
+            for q in grp[1:]:
+                union(grp[0], q)
+
+    clusters: dict = defaultdict(list)
+    for i, p in enumerate(tx):
+        clusters[find(i)].append(p)
+
+    def rep_key(p):
+        # 5'-most TSS sorts first: plus -> lower coord, minus -> higher.
+        five_prime_pos = (p["tss"] if p["strand"] == "plus" else -p["tss"])
+        rpm = p["_rpm"] if p["_rpm"] is not None else -1.0
+        return (0 if p["_has_atg"] else 1,     # valid mRNA preferred
+                -rpm,                          # strongest TSS abundance
+                five_prime_pos,               # then 5'-most TSS
+                -p.get("span", 0))            # then most spanning reads
+
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        stats["rule_b_clusters"] += 1
+        members.sort(key=rep_key)
+        for p in members[1:]:
+            p["dropped"] = True
+            stats["rule_b_dropped"] += 1
+
+    # --- Lever 1: flag not_enriched survivors (kept) ------------------------
+    for p in tx:
+        if p.get("dropped"):
+            continue
+        if p.get("_ev") == "not_enriched":
+            p["note"] += "; FLAG=not_enriched(ratio<1; background)"
+            stats["lever1_flagged"] += 1
+
+    # --- Lever 2: drop weak tss_only predictions (--min-tx-5p) -------------
+    min_5p = getattr(args, "min_tx_5p", 0) or 0
+    if min_5p > 0:
+        for p in tx:
+            if p.get("dropped"):
+                continue
+            if (p["linkage"] == "tss_only"
+                    and p.get("five_prime", 0) < min_5p):
+                p["dropped"] = True
+                stats["lever2_dropped"] += 1
+
+    return stats
 
 
 # --- TSS / TTS site annotations --------------------------------------------
@@ -673,7 +881,7 @@ def write_tbl(rec, out_path) -> int:
 
 
 def write_notes(out_path, rec, preds, args, counts, skipped_compound,
-                inputs, have_ref) -> None:
+                inputs, have_ref, nr_stats=None) -> None:
     n_tx = counts.get("tx_observed", 0) + counts.get("tx_pred", 0)
     lines = [
         "Cappable-seq genome annotation -- submission notes",
@@ -706,6 +914,27 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         "with no coding overlap (non-coding)",
         (f"  (pinned: --tx-key '{args.tx_key}' overrides the split)"
          if args.tx_key else ""),
+        "",
+        "Transcript-noise reduction (annotation layer only; the evidence CSVs",
+        "  remain exhaustive, and --keep-all-transcripts restores the full view):",
+        f"  Rule A (re-key)     : {nr_stats.get('rule_a_rekeyed', 0) if nr_stats else 0} "
+        "transcript(s) re-keyed mRNA->ncRNA whose TSS sits inside every CDS they",
+        "                         overlap (no start codon contained -> cannot be",
+        "                         that CDS's mRNA; kept, not deleted).",
+        f"  Rule B (collapse)   : {nr_stats.get('rule_b_clusters', 0) if nr_stats else 0} "
+        "redundant cluster(s) of transcripts sharing a (chromosome, strand, TTS)",
+        f"                         or a fully-covered CDS; {nr_stats.get('rule_b_dropped', 0) if nr_stats else 0} "
+        "non-representative(s)",
+        "                         dropped (representative = start-codon-containing",
+        "                         transcript first, then strongest TSS rpm, then",
+        "                         5'-most TSS, then most spanning reads).",
+        f"  Lever 1 (flag)      : {nr_stats.get('lever1_flagged', 0) if nr_stats else 0} "
+        "survivor(s) with a not-enriched TSS (ratio < 1) carry a FLAG note",
+        "                         (kept: the ratio depends on control-library",
+        "                         normalization, which may not transfer).",
+        f"  Lever 2 (drop)      : --min-tx-5p {args.min_tx_5p} "
+        f"({nr_stats.get('lever2_dropped', 0) if nr_stats else 0} weak tss_only "
+        "prediction(s) dropped; 0 = disabled).",
         "",
         "Feature representation:",
         f"  transcripts  -> '{args.coding_key}' / '{args.noncoding_key}' by coding",
@@ -861,6 +1090,17 @@ def main() -> int:
                     help="annotate only fully-linked (observed) transcripts and "
                          "their terminators; skip predicted tss_only / unlinked "
                          "tts_only features")
+    ap.add_argument("--keep-all-transcripts", dest="keep_all",
+                    action="store_true",
+                    help="disable transcript-noise reduction (Rule A re-key, "
+                         "Rule B redundancy collapse, not-enriched flags, weak "
+                         "prediction drops); annotate every transcript row as "
+                         "found. Evidence CSVs are exhaustive either way")
+    ap.add_argument("--min-tx-5p", dest="min_tx_5p", type=int, default=0,
+                    help="minimum 5'-end reads a predicted (tss_only) "
+                         "transcript needs to stay in the annotation; weaker "
+                         "ones are dropped (0 = keep all predictions, the "
+                         "default)")
     args = ap.parse_args()
 
     sample = args.sample
@@ -901,17 +1141,21 @@ def main() -> int:
     print(f"[ann] record {rec.id}: {n_existing:,} existing features, "
           f"{genome_len:,} bp; {len(rows)} transcript rows")
 
-    # --- build + tag + classify predictions --------------------------------
+    # --- build + classify + noise-reduce predictions -----------------------
     preds = build_predictions(rows, tss_ev, tts_ev, args, genome_len)
     site_preds = build_site_predictions(rows, tss_ev, tts_ev, args, genome_len)
     preds = preds + site_preds
     preds.sort(key=lambda p: (p["chr"], p["strand"], p["start_0"], p["end_0"],
                               p["kind"], p["name"]))
-    assign_locus_tags(preds, args.locus_prefix, sample)
     cds = collect_cds_intervals(rec)
     classify_transcripts(preds, cds, coding_key=args.coding_key,
                          noncoding_key=args.noncoding_key, force_key=args.tx_key,
                          site_key=args.site_key)
+    nr_stats = apply_noise_reduction(preds, tss_ev, cds, args)
+    n_dropped = sum(1 for p in preds if p.get("dropped"))
+    if n_dropped:
+        preds = [p for p in preds if not p.get("dropped")]
+    assign_locus_tags(preds, args.locus_prefix, sample)   # after filtering
     counts = defaultdict(int)
     for p in preds:
         if p["kind"] == "tss_site":
@@ -934,6 +1178,15 @@ def main() -> int:
         print(f"[ann] transcript keys: {counts.get(args.coding_key, 0)} "
               f"'{args.coding_key}' (coding overlap) / "
               f"{counts.get(args.noncoding_key, 0)} '{args.noncoding_key}'")
+    if nr_stats:
+        print(f"[ann] noise reduction: Rule A re-keyed "
+              f"{nr_stats['rule_a_rekeyed']} transcript(s) mRNA->ncRNA (TSS "
+              f"inside CDS, no start codon); Rule B collapsed "
+              f"{nr_stats['rule_b_clusters']} redundant cluster(s) and dropped "
+              f"{nr_stats['rule_b_dropped']}; Lever 1 flagged "
+              f"{nr_stats['lever1_flagged']} not-enriched survivor(s); Lever 2 "
+              f"dropped {nr_stats['lever2_dropped']} weak tss_only "
+              f"(--min-tx-5p {args.min_tx_5p})")
 
     # --- write outputs ------------------------------------------------------
     add_features_to_record(rec, preds)
@@ -963,7 +1216,8 @@ def main() -> int:
               ("TTS evidence", tts_csv if tts_ev else "n/a"),
               ("RefSeq GFF", ref_gff if have_ref else "n/a")]
     notes_out = outdir / f"{sample}_submission_notes.txt"
-    write_notes(notes_out, rec, preds, args, counts, skipped, inputs, have_ref)
+    write_notes(notes_out, rec, preds, args, counts, skipped, inputs, have_ref,
+                nr_stats)
 
     print(f"[ann] wrote: {gbk_out.name}, {gff_out.name}, {fna_out.name}, "
           f"{tbl_out.name}, {notes_out.name} -> {outdir}")

@@ -58,7 +58,9 @@ def tx_row(tss, tts, strand="plus", chr_="chr1", linkage="observed",
 def make_args(**kw):
     base = dict(only_observed=False, predicted_length=1000, term_window=25,
                 tx_key="ncRNA", locus_prefix="cappable",
-                site_key="misc_feature", site_window=25)
+                site_key="misc_feature", site_window=25,
+                coding_key="mRNA", noncoding_key="ncRNA",
+                keep_all=False, min_tx_5p=0)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -270,6 +272,147 @@ def test_classify_terminator_keeps_regulatory():
     annotate.assign_locus_tags(preds, "cap", "S1")
     annotate.classify_transcripts(preds, {1: [(0, 1000)], -1: []})
     assert preds[0]["is_term"] and preds[0]["type"] == "regulatory"
+
+
+# --- transcript-noise reduction (annotation layer) --------------------------
+
+def _noise_preds(rows, cds, **arg_kw):
+    """Build + classify preds for noise tests with the mRNA/ncRNA split ON."""
+    args = make_args(tx_key=None, **arg_kw)
+    preds = annotate.build_predictions(rows, {}, {}, args, 10_000)
+    annotate.classify_transcripts(preds, cds, coding_key="mRNA",
+                                  noncoding_key="ncRNA", force_key=None,
+                                  site_key="misc_feature")
+    return preds, args
+
+
+def test_noise_rule_a_rekeys_no_start_codon():
+    # plus strand: transcript [200,400) overlaps CDS [150,300) but starts AFTER
+    # the ATG (200 > 150) -> contains no start codon -> re-keyed mRNA->ncRNA.
+    cds = {1: [(150, 300)], -1: []}
+    rows = [tx_row(200, 400, spanning="5")]
+    preds, args = _noise_preds(rows, cds)
+    assert preds[0]["type"] == "mRNA"              # mRNA before noise reduction
+    stats = annotate.apply_noise_reduction(preds, {}, cds, args)
+    assert stats["rule_a_rekeyed"] == 1
+    assert preds[0]["type"] == "ncRNA"
+    assert "no start codon" in preds[0]["note"]
+    assert not preds[0].get("dropped")             # re-keyed, NOT dropped
+
+
+def test_noise_rule_a_keeps_start_codon():
+    # plus strand: transcript [100,400) overlaps CDS [150,300) and starts BEFORE
+    # the ATG (100 <= 150) -> contains the start codon -> stays mRNA.
+    cds = {1: [(150, 300)], -1: []}
+    rows = [tx_row(100, 400, spanning="5")]
+    preds, args = _noise_preds(rows, cds)
+    stats = annotate.apply_noise_reduction(preds, {}, cds, args)
+    assert stats["rule_a_rekeyed"] == 0
+    assert preds[0]["type"] == "mRNA"
+
+
+def test_noise_rule_a_minus_strand():
+    # minus strand: CDS [150,300), ATG at ce-1. Transcript [100,250) ends at 250
+    # < 300 -> contains no start codon -> re-keyed; its TSS (5' end = 250) sits
+    # inside the CDS.
+    cds = {1: [], -1: [(150, 300)]}
+    rows = [tx_row(250, 100, strand="minus", spanning="5")]
+    preds, args = _noise_preds(rows, cds)
+    stats = annotate.apply_noise_reduction(preds, {}, cds, args)
+    assert stats["rule_a_rekeyed"] == 1
+    assert preds[0]["type"] == "ncRNA"
+
+
+def test_noise_rule_b_shared_tts_collapses():
+    # two transcripts sharing TTS=500 (different TSSs): the stronger TSS (higher
+    # rpm) is kept, the weaker dropped.
+    cds = {1: [], -1: []}
+    rows = [tx_row(100, 500, spanning="5", tss_rpm_enriched="100"),
+            tx_row(200, 500, spanning="50", tss_rpm_enriched="10")]
+    preds, args = _noise_preds(rows, cds)
+    stats = annotate.apply_noise_reduction(preds, {}, cds, args)
+    assert stats["rule_b_clusters"] == 1
+    kept = [p for p in preds if p["kind"] == "tx" and not p.get("dropped")]
+    assert len(kept) == 1
+    assert kept[0]["tss"] == 100                   # higher rpm kept
+
+
+def test_noise_rule_b_shared_cds_collapses():
+    # two transcripts fully covering the same CDS [200,400) but with different
+    # TTSs: collapsed by shared full-CDS cover.
+    cds = {1: [(200, 400)], -1: []}
+    rows = [tx_row(100, 600, spanning="5", tss_rpm_enriched="10"),
+            tx_row(150, 700, spanning="5", tss_rpm_enriched="100")]
+    preds, args = _noise_preds(rows, cds)
+    stats = annotate.apply_noise_reduction(preds, {}, cds, args)
+    kept = [p for p in preds if p["kind"] == "tx" and not p.get("dropped")]
+    assert len(kept) == 1
+    assert kept[0]["tss"] == 150                   # higher rpm kept
+
+
+def test_noise_rule_b_keeper_prefers_start_codon():
+    # a valid mRNA (contains the CDS ATG) with LOWER rpm beats a stronger
+    # internal-start transcript (no ATG) that shares the same TTS.
+    cds = {1: [(200, 400)], -1: []}
+    rows = [tx_row(100, 500, spanning="5", tss_rpm_enriched="10"),
+            tx_row(250, 500, spanning="50", tss_rpm_enriched="100")]
+    preds, args = _noise_preds(rows, cds)
+    annotate.apply_noise_reduction(preds, {}, cds, args)
+    kept = [p for p in preds if p["kind"] == "tx" and not p.get("dropped")]
+    assert len(kept) == 1
+    assert kept[0]["tss"] == 100                   # valid mRNA kept, lower rpm
+    assert kept[0]["type"] == "mRNA"
+
+
+def test_noise_lever1_flags_not_enriched():
+    # a survivor whose TSS is not_enriched gets a FLAG note but is kept.
+    cds = {1: [], -1: []}
+    rows = [tx_row(100, 500, spanning="5", tss_evidence="not_enriched")]
+    preds, args = _noise_preds(rows, cds)
+    stats = annotate.apply_noise_reduction(preds, {}, cds, args)
+    assert stats["lever1_flagged"] == 1
+    assert not preds[0].get("dropped")
+    assert "FLAG=not_enriched" in preds[0]["note"]
+
+
+def test_noise_lever2_drops_weak_tss_only():
+    # --min-tx-5p drops a predicted transcript below the 5'-support threshold.
+    cds = {1: [], -1: []}
+    rows = [tx_row(100, None, linkage="tss_only", spanning="2",
+                   tss_5prime_reads="2", tss_evidence="enriched")]
+    preds, _ = _noise_preds(rows, cds)
+    stats = annotate.apply_noise_reduction(
+        preds, {}, cds, make_args(tx_key=None, min_tx_5p=5))
+    assert stats["lever2_dropped"] == 1
+    assert preds[0].get("dropped") is True
+
+
+def test_noise_keep_all_disables_everything():
+    # --keep-all-transcripts: no re-key, no collapse, no flag.
+    cds = {1: [(150, 300)], -1: []}
+    rows = [tx_row(200, 500, spanning="5"),          # Rule A + B candidate
+            tx_row(250, 500, spanning="5", tss_evidence="not_enriched")]
+    preds, _ = _noise_preds(rows, cds)
+    stats = annotate.apply_noise_reduction(
+        preds, {}, cds, make_args(tx_key=None, keep_all=True))
+    assert dict(stats) == {}
+    assert all(not p.get("dropped") for p in preds)
+    assert all(p["type"] == "mRNA" for p in preds if p["kind"] == "tx")
+
+
+def test_noise_terminators_untouched():
+    # Rule B only touches transcripts (kind == "tx"); terminators survive.
+    cds = {1: [], -1: []}
+    rows = [tx_row(100, 500, spanning="5", tss_rpm_enriched="100"),
+            tx_row(200, 500, spanning="5", tss_rpm_enriched="10")]
+    preds, args = _noise_preds(rows, cds)
+    preds.append({"kind": "term", "chr": "chr1", "strand": "plus",
+                  "loc": FeatureLocation(490, 510), "start_0": 490, "end_0": 510,
+                  "note": "terminator", "name": "term_500", "is_term": True,
+                  "linkage": "observed"})
+    annotate.apply_noise_reduction(preds, {}, cds, args)
+    terms = [p for p in preds if p["kind"] == "term"]
+    assert len(terms) == 1 and not terms[0].get("dropped")
 
 
 # --- TSS / TTS site annotations --------------------------------------------
