@@ -30,8 +30,11 @@ within the error window), a pseudocount log2 ratio and an evidence label
 (enriched_only / enriched / not_enriched), plus abundance grading
 (abundance_rel = fraction of the sample's strongest peak, and its global
 competition rank) so relative expression of neighboring or distant TSSs is
-directly comparable. Nothing is filtered out, so the table doubles as the
-weight-of-evidence input for genome annotation.
+directly comparable, and a per-TSS confidence window (win_start/win_end, the
+0-based half-open span of the 5'-most anchor; 'NA' when anchoring was off) so
+annotation can render each TSS at its measured precision. Nothing is filtered
+out, so the table doubles as the weight-of-evidence input for genome
+annotation.
 Note: the threshold-filtered outputs above are the upstream-faithful
 default; with an rRNA-depleted control and no spike-in the absolute
 threshold is not transferable from the paper -- score, don't cut.
@@ -91,31 +94,49 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / "scripts"))
 from paths import (clustered_csv as _clustered_csv,  # noqa: E402
-                   fai_for, tss_dir as _tss_dir)
+                   fai_for, read_fai, tss_dir as _tss_dir)
 
 CLUSTERED_COLS = [
     "chr", "start_peak", "end_peak", "qvalue", "prominence", "strand_peak",
     "width", "start_cov", "end_cov", "cov", "width_cov", "mapped_reads",
     "full_cov_peak", "decision_v", "index", "index1", "full_cov_clust", "RPM",
 ]
+# Trailing confidence-window columns emitted by scripts/cluster_peaks.py when
+# 5'-anchoring is on ('NA' otherwise); read opportunistically so older
+# clustered CSVs (without them) stay readable.
+WINDOW_COLS = ["win_start", "win_end"]
 
 
 def read_clustered(path: Path) -> list[dict]:
-    """Read a scripts/cluster_peaks.py output CSV; values kept as raw strings."""
+    """Read a scripts/cluster_peaks.py output CSV; values kept as raw strings.
+
+    Handles the unnamed row-name column (leading empty header field) with or
+    without it, and the optional trailing win_start/win_end confidence-window
+    columns. When the window columns are absent every record gets win_start =
+    win_end = 'NA', so downstream consumers see a uniform shape.
+    """
     with open(path, newline="") as fh:
         header = next(csv.reader(fh))
         rows = [r for r in csv.reader(fh) if r]
-    if len(header) == len(CLUSTERED_COLS) + 1:
+    if header and header[0] == "":
         # unnamed row-name column prepended by write.csv
         rows = [r[1:] for r in rows]
         header = header[1:]
-    if len(header) != len(CLUSTERED_COLS):
+    has_window = len(header) == len(CLUSTERED_COLS) + len(WINDOW_COLS)
+    if len(header) != len(CLUSTERED_COLS) and not has_window:
         sys.exit(f"{path}: unexpected clustered-CSV layout "
-                 f"({len(header)} columns; expected "
-                 f"{len(CLUSTERED_COLS)} or {len(CLUSTERED_COLS)+1})")
+                 f"({len(header)} columns; expected {len(CLUSTERED_COLS)} "
+                 f"named columns, with an optional leading row-name column "
+                 f"and optional trailing {', '.join(WINDOW_COLS)})")
     out = []
     for r in rows:
         rec = dict(zip(CLUSTERED_COLS, r))
+        if has_window:
+            rec["win_start"] = r[len(CLUSTERED_COLS)]
+            rec["win_end"] = r[len(CLUSTERED_COLS) + 1]
+        else:
+            rec["win_start"] = "NA"
+            rec["win_end"] = "NA"
         out.append(rec)
     return out
 
@@ -179,10 +200,14 @@ def awk_div(num: str, den: str) -> float:
 
 # Columns of the all-peaks enrichment evidence table (one row per enriched
 # candidate TSS; nothing is filtered out). See README "Enrichment evidence".
+# win_start/win_end are the 0-based half-open confidence window of the
+# 5'-most anchor (from the clustered CSV; 'NA' when anchoring was off), so
+# annotation can render a per-TSS precision window instead of a fixed one.
 EVIDENCE_COLS = [
     "id", "chr", "strand", "position", "start_peak", "end_peak", "span_bp",
     "rpm_enriched", "abundance_rel", "rank", "cov_enriched", "control_match",
     "rpm_control", "cov_control", "ratio", "log2_ratio_pc", "evidence",
+    "win_start", "win_end",
 ]
 
 
@@ -266,6 +291,7 @@ def build_evidence_rows(enr: list[dict], ctl: list[dict], sign: str,
             f"{cov_e:.6g}",
             match, f"{rpm_c:.6g}", f"{cov_c:.6g}",
             ratio_s, f"{log2r:.6g}", evidence,
+            e.get("win_start", "NA"), e.get("win_end", "NA"),
         ])
     return rows
 
@@ -348,9 +374,17 @@ def annotate_sign(sign: str, enr: list[dict], ctl: list[dict], paths: dict,
 
 
 def write_bed_file(rows: list[dict] | list[list[str]], side: str, sign: str,
-                   upstream: int, downstream: int, paths: dict) -> Path:
+                   upstream: int, downstream: int, paths: dict,
+                   chrom_len: dict[str, int] | None = None) -> Path:
     """Write the per-condition peaks BED for one strand (upstream
-    Pos/NegPeaksToBedFile). `side` is 'enriched' or 'control'."""
+    Pos/NegPeaksToBedFile). `side` is 'enriched' or 'control'.
+
+    The extraction window is clamped to the molecule [0, chrom_len) when
+    chrom_len is given: a TSS called within `upstream` bp of a chromosome
+    edge (e.g. right at the origin of the circular R7A chromosome) would
+    otherwise yield a negative BED start, which bedtools getfasta rejects.
+    Clipped windows are shorter than nominal but stay in range; a window
+    that collapses to zero length is skipped (counted + warned)."""
     up = upstream
     down = downstream
     prefix = "TSS_POS" if sign == "plus" else "TSS_NEG"
@@ -360,6 +394,7 @@ def write_bed_file(rows: list[dict] | list[list[str]], side: str, sign: str,
 
     out = paths["tss_dir"] / (
         f"{paths['sample']}_{side}_{paths['ident']}_peaks.{sign}.bed")
+    n_clipped = n_skipped = 0
     with open(out, "w") as fh:
         for i, r in enumerate(rows, start=1):
             pos = int(float(r[pos_i]))
@@ -367,7 +402,21 @@ def write_bed_file(rows: list[dict] | list[list[str]], side: str, sign: str,
                 start, end = pos - up, pos + down
             else:
                 start, end = pos - down, pos + up
+            if chrom_len is not None:
+                clen = chrom_len.get(r[chr_i])
+                if clen is not None:
+                    c_start, c_end = max(0, start), min(end, clen)
+                    if c_start != start or c_end != end:
+                        n_clipped += 1
+                    start, end = c_start, c_end
+                    if start >= end:      # collapsed at a molecule edge
+                        n_skipped += 1
+                        continue
             fh.write(f"{r[chr_i]}\t{start}\t{end}\t{prefix}_{i}\t0\t{strand}\n")
+    if n_clipped or n_skipped:
+        print(f"[tss] {paths['sample']}_{side}_{paths['ident']} {sign}: "
+              f"clipped {n_clipped} window(s) to the molecule edge"
+              + (f", skipped {n_skipped} collapsed" if n_skipped else ""))
     return out
 
 
@@ -458,7 +507,7 @@ def main() -> int:
     fasta = Path(args.fasta) if args.fasta else default_fasta(sample)
     if not fasta.exists():
         sys.exit(f"ERROR: FASTA not found: {fasta}")
-    ensure_fai(fasta)
+    chrom_len = read_fai(ensure_fai(fasta))
 
     paths = {
         "sample": sample,
@@ -513,7 +562,8 @@ def main() -> int:
         w = csv.writer(fh, lineterminator="\n")
         w.writerow(EVIDENCE_COLS)
         w.writerows(ev_rows)
-    counts = Counter(r[-1] for r in ev_rows)
+    ev_idx = EVIDENCE_COLS.index("evidence")
+    counts = Counter(r[ev_idx] for r in ev_rows)
     print(f"[tss] evidence: {len(ev_rows)} candidate TSSs "
           f"({counts.get('enriched_only', 0)} enriched_only, "
           f"{counts.get('enriched', 0)} enriched, "
@@ -525,7 +575,8 @@ def main() -> int:
         with open(combined, "w") as out:
             for sign in ("plus", "minus"):       # upstream: cat plus minus
                 bed = write_bed_file(all_rows[sign], side, sign,
-                                     args.upstream, args.downstream, paths)
+                                     args.upstream, args.downstream, paths,
+                                     chrom_len)
                 out.write(bed.read_text())
         fa_out = outdir / f"TSS_seq_{sample}_{side}_{ident}.fa.out"
         subprocess.run(

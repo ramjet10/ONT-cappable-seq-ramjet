@@ -88,7 +88,7 @@ sys.path.insert(0, str(REPO / "scripts"))
 from call_tss import (assign_global_ranks,  # noqa: E402
                       default_fasta, ensure_fai, read_clustered)
 from paths import (clustered_csv as _clustered_csv,  # noqa: E402
-                   sorted_bam, tts_dir as _tts_dir)
+                   read_fai, sorted_bam, tts_dir as _tts_dir)
 
 
 class RangeBIT:
@@ -135,16 +135,6 @@ class RangeBIT:
         if l >= r:
             return 0
         return self.prefix(r) - self.prefix(l)
-
-
-def read_fai(path: Path) -> dict[str, int]:
-    lengths: dict[str, int] = {}
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        f = line.split("\t")
-        lengths[f[0]] = int(f[1])
-    return lengths
 
 
 def read_bam_bed(bam: Path) -> dict[str, dict[str, list]]:

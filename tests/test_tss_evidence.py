@@ -25,9 +25,13 @@ sys.path.insert(0, str(REPO / "scripts"))
 import call_tss  # noqa: E402
 
 
-def row(dv, rpm, cov=6, chr_="chr1"):
-    """Synthetic clustered-CSV record (dict shape read_clustered returns)."""
-    return {
+def row(dv, rpm, cov=6, chr_="chr1", win=None):
+    """Synthetic clustered-CSV record (dict shape read_clustered returns).
+
+    `win` is an optional (win_start, win_end) pair; when omitted the record
+    carries no window columns, exercising build_evidence_rows' 'NA' default.
+    """
+    rec = {
         "chr": chr_,
         "start_peak": str(dv - 10),
         "end_peak": str(dv + 10),
@@ -47,6 +51,9 @@ def row(dv, rpm, cov=6, chr_="chr1"):
         "full_cov_clust": str(cov),
         "RPM": str(rpm),
     }
+    if win is not None:
+        rec["win_start"], rec["win_end"] = str(win[0]), str(win[1])
+    return rec
 
 
 def as_dict(rows):
@@ -70,7 +77,19 @@ def test_evidence_columns():
         "span_bp", "rpm_enriched", "abundance_rel", "rank", "cov_enriched",
         "control_match", "rpm_control", "cov_control", "ratio",
         "log2_ratio_pc", "evidence",
+        "win_start", "win_end",
     ]
+
+
+def test_evidence_window_carried_and_default():
+    # win_start/win_end are carried from the enriched record when present...
+    out = build([row(100, 10, win=(99, 101))], [])
+    assert out[0]["win_start"] == "99"
+    assert out[0]["win_end"] == "101"
+    # ...and default to 'NA' when the record has no window columns
+    out = build([row(100, 10)], [])
+    assert out[0]["win_start"] == "NA"
+    assert out[0]["win_end"] == "NA"
 
 
 def test_evidence_id_and_geometry():

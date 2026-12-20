@@ -286,19 +286,35 @@ def test_tss_ratio_chain_end_to_end(tmp_path):
 
 
 def test_tss_reader_handles_both_layouts(tmp_path):
-    rows = make_clustered_rows("x", [10], {10: 1})
+    base = make_clustered_rows("x", [10], {10: 1})[0]
+    # read_clustered always yields the 18 named cols plus win_start/win_end
+    # ('NA' when the file has no window columns).
+    expected_no_win = {**base, "win_start": "NA", "win_end": "NA"}
+
+    def write(path, header_extra, row_extra, rowname):
+        with open(path, "w", newline="") as fh:
+            w = csv.writer(fh)
+            head = ([""] if rowname else []) + call_tss.CLUSTERED_COLS \
+                + header_extra
+            w.writerow(head)
+            w.writerow(([1] if rowname else [])
+                       + [base[c] for c in call_tss.CLUSTERED_COLS]
+                       + row_extra)
+
+    # leading row-name column, no window columns
     with_rowname = tmp_path / "with.csv"
+    write(with_rowname, [], [], rowname=True)
+    # no row-name column, no window columns
     without = tmp_path / "without.csv"
-    with open(with_rowname, "w", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow([""] + call_tss.CLUSTERED_COLS)
-        w.writerow([1] + [rows[0][c] for c in call_tss.CLUSTERED_COLS])
-    with open(without, "w", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(call_tss.CLUSTERED_COLS)
-        w.writerow([rows[0][c] for c in call_tss.CLUSTERED_COLS])
-    assert call_tss.read_clustered(with_rowname) == rows
-    assert call_tss.read_clustered(without) == rows
+    write(without, [], [], rowname=False)
+    assert call_tss.read_clustered(with_rowname) == [expected_no_win]
+    assert call_tss.read_clustered(without) == [expected_no_win]
+
+    # leading row-name column + trailing window columns
+    with_window = tmp_path / "window.csv"
+    write(with_window, call_tss.WINDOW_COLS, ["9", "11"], rowname=True)
+    assert call_tss.read_clustered(with_window) == \
+        [{**base, "win_start": "9", "win_end": "11"}]
 
 
 def test_awk_div_semantics():

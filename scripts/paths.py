@@ -35,6 +35,17 @@ def fai_for(fasta: Path) -> Path:
     return Path(str(fasta) + ".fai")
 
 
+def read_fai(path: Path) -> dict[str, int]:
+    """{chrom: length} parsed from a `samtools faidx` .fai index."""
+    lengths: dict[str, int] = {}
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        f = line.split("\t")
+        lengths[f[0]] = int(f[1])
+    return lengths
+
+
 def tss_dir(results_dir: Path, sample: str, ident: str) -> Path:
     return results_dir / "transcript_boundaries" / f"TSS_{sample}" / f"TSS_{sample}_{ident}"
 

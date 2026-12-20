@@ -42,13 +42,16 @@ key with --tx-key.
 
 TSS / TTS site annotations: in addition to the transcript spans, every unique
 TSS and every unique TTS gets its own standalone site feature (default key
-'misc_feature', --site-key) shown as a short window (--site-window). Each site
-feature is NAMED with its evidence statistics so sites can be ranked by
-likelihood and relative expression without opening the /note:
-  TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<abundance>_rank<rank>
+'misc_feature', --site-key). A TSS site spans the measured 5' confidence window
+from clustering (tight 1-2 bp up to the --site-window cap) so its precision is
+visible; a TTS site uses a centred --site-window display box. Each site feature
+is NAMED with its evidence statistics so sites can be ranked by likelihood,
+relative expression and start precision without opening the /note:
+  TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<abundance>_rank<rank>[_<precision>_win<w>]
   TTS: tts_<pos>_<status>_drop<drop>_abund<abundance>_rank<rank>
 Likelihood = TSS evidence/ratio or TTS status/drop; relative expression =
-abundance + global rank. These sit ALONGSIDE the transcript/terminator
+abundance + global rank; precision = tight/moderate/diffuse confidence-window
+width. These sit ALONGSIDE the transcript/terminator
 features (which are kept), so a browser can filter by feature type.
 
 Feature order: the annotated record keeps every pre-existing feature and
@@ -447,6 +450,60 @@ def _tts_stats(r: dict, ev: dict) -> dict:
     }
 
 
+def _precision_grade(width: int) -> str:
+    """Precision tier for a TSS confidence-window width (bp).
+
+    tight = the 5' start is localized to 1-2 bp; moderate = a few bp of
+    spread; diffuse = a broad start region (up to the clustering --max-window
+    cap). Derived from the measured start-concentration width, not the display
+    window, so it reflects how precisely the TSS was called.
+    """
+    if width <= 2:
+        return "tight"
+    if width <= 8:
+        return "moderate"
+    return "diffuse"
+
+
+def _tss_site_window(ev, pos: int, strand: str, site_window: int,
+                     genome_len: int):
+    """(FeatureLocation, width, grade) for a TSS site feature.
+
+    Uses the evidence row's measured confidence window (win_start/win_end,
+    0-based half-open, from scripts/cluster_peaks.py) when present, so the
+    feature spans the region the 5' starts actually concentrate in rather than
+    a fixed box. The window is trimmed to the --site-window ceiling from its 5'
+    end (keeping the TSS position inside) and clamped to the molecule. With no
+    measured window the legacy centred --site-window box is used and grade is
+    'NA' (no precision claim).
+    """
+    ws = we = None
+    if ev:
+        try:
+            ws = int(float(ev.get("win_start")))
+            we = int(float(ev.get("win_end")))
+        except (TypeError, ValueError):
+            ws = we = None
+    strand_i = 1 if strand == "plus" else -1
+    if ws is None or we is None or we <= ws:
+        loc = term_location(pos, strand, site_window, genome_len)
+        return loc, site_window, "NA"
+    # precision reflects the measured start-concentration width, before any
+    # display trim, so the grade is a property of the call, not of --site-window
+    width = we - ws
+    grade = _precision_grade(width)
+    # trim to the display ceiling from the 5' (TSS) end so the position stays
+    # inside, then clamp to the molecule
+    if width > site_window:
+        if strand == "plus":
+            we = ws + site_window
+        else:
+            ws = we - site_window
+    start = max(0, ws)
+    end = min(we, genome_len)
+    return FeatureLocation(start, end, strand=strand_i), width, grade
+
+
 def build_site_predictions(rows: list[dict], tss_ev: dict, tts_ev: dict,
                            args, genome_len: int):
     """One misc_feature per unique TSS and TTS, named with its statistics.
@@ -468,19 +525,31 @@ def build_site_predictions(rows: list[dict], tss_ev: dict, tts_ev: dict,
             if key not in seen_tss:
                 seen_tss.add(key)
                 ev = (tss_ev or {}).get(key)
-                loc = term_location(pos, strand, args.site_window, genome_len)
+                loc, win_width, grade = _tss_site_window(
+                    ev, pos, strand, args.site_window, genome_len)
                 s = _tss_stats(r, ev)
+                # precision grade + measured window width in the name only when
+                # a window was actually measured (keeps no-window names stable)
+                win_token = f"_{grade}_win{win_width}" if grade != "NA" else ""
+                note_bits = [
+                    f"cappable-seq transcription start site (TSS={pos})",
+                    f"evidence={s['evidence']}", f"ratio={s['ratio']}",
+                    f"abundance={s['abundance']}", f"rank={s['rank']}",
+                    f"rpm={s['rpm']}",
+                ]
+                if grade != "NA":
+                    note_bits.append(f"precision={grade}")
+                    note_bits.append(
+                        f"confidence_window={loc.start}-{loc.end} "
+                        f"(0-based, {win_width} bp)")
+                note_bits.append("inference=ONT cappable-seq TSS/TTS mapping")
                 preds.append({
                     "kind": "tss_site", "chr": chrom, "strand": strand,
                     "loc": loc, "start_0": loc.start, "end_0": loc.end,
                     "name": (f"tss_{pos}_{s['evidence']}_ratio{s['ratio']}"
-                             f"_abund{s['abundance']}_rank{s['rank']}"),
-                    "note": ("; ".join([
-                        f"cappable-seq transcription start site (TSS={pos})",
-                        f"evidence={s['evidence']}", f"ratio={s['ratio']}",
-                        f"abundance={s['abundance']}", f"rank={s['rank']}",
-                        f"rpm={s['rpm']}",
-                        "inference=ONT cappable-seq TSS/TTS mapping"])),
+                             f"_abund{s['abundance']}_rank{s['rank']}"
+                             f"{win_token}"),
+                    "note": "; ".join(note_bits),
                     "is_term": False, "linkage": r.get("linkage", ""),
                 })
         if r.get("tts"):
@@ -645,13 +714,19 @@ def write_notes(out_path, rec, preds, args, counts, skipped_compound,
         "                   non-top-hit and unlinked terminators carry their",
         "                   evidence values (drop / spanning reads / RPM / rank)",
         "                   in the feature name and /note.",
-        f"  TSS/TTS sites-> '{args.site_key}' features, one per unique TSS / TTS",
-        f"                   (window --site-window {args.site_window} bp), each",
-        "                   NAMED with its statistics so sites can be ranked:",
-        "                     TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<ab>_rank<rank>",
+        f"  TSS/TTS sites-> '{args.site_key}' features, one per unique TSS / TTS.",
+        "                   A TSS site spans its measured 5' confidence window",
+        f"                   (tight 1-2 bp up to the --site-window {args.site_window}",
+        "                   bp cap); a TTS site is a centred display box. Each",
+        "                   site is NAMED with its statistics so sites can be",
+        "                   ranked:",
+        "                     TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<ab>_rank<rank>[_<prec>_win<w>]",
         "                     TTS: tts_<pos>_<status>_drop<drop>_abund<ab>_rank<rank>",
         "                   (likelihood = TSS evidence/ratio or TTS status/drop;",
-        "                    relative expression = abundance + global rank).",
+        "                    relative expression = abundance + global rank;",
+        "                    precision = tight/moderate/diffuse confidence-window",
+        "                    width, so neighboring or distant TSSs are directly",
+        "                    comparable).",
         "  locus_tags    -> "
         f"{args.locus_prefix}_{args.sample}_<NNNNN> (unique, genomic order).",
         "  feature order -> features are interleaved by genomic position",

@@ -4,20 +4,34 @@ ONT cappable-seq: peak calling (stage 2 of 4) -- standalone.
 
 Turns the sorted BAMs produced by readprepmap.py into the clustered
 TSS/TTS peak CSVs consumed by call_tss.py / call_tts.py. Peak-calling
-parameters (cluster width, minimum coverage) are CLI flags with defaults
-matching the upstream paper (width 15/30, min coverage 25/25/2/5), so
-re-tuning is just a flag + re-run.
+parameters (cluster width, minimum coverage) are CLI flags, so re-tuning is
+just a flag + re-run. Defaults follow the upstream paper (cluster width 15/30;
+min coverage 25/25/2/5) except for the two enriched gates, lowered to 5 (5')
+and 10 (3') for the reasons given below.
 
-One deliberate deviation: the enriched 3' (TTS) minimum-coverage default is
-10, not the upstream 25. 3'-end coverage is intrinsically sparser than 5'
-(ONT reads truncate before reaching a true terminator), so the symmetric 25/25
-gate discards real low-coverage terminators and their transcripts can never be
-linked. On R7A, lowering the 3' gate 25 -> 10 nearly doubles the read-confirmed
-transcripts (756 -> 1,413 distinct TSSs); the recovered transcripts overlap
-RefSeq CDS at 83% (vs 55% for the cov>=25 set) and carry higher TSS
-enrichment, so they are real, mostly-coding RNAs -- not noise. Candidates are
-never dropped: call_tts.py still labels every 3' end passed/dropped by its
-coverage-drop signature, so the strict set stays selectable downstream.
+Two deliberate deviations from the upstream 25/25 gate:
+
+* The enriched 3' (TTS) minimum-coverage default is 10. 3'-end coverage is
+  intrinsically sparser than 5' (ONT reads truncate before reaching a true
+  terminator), so the symmetric 25/25 gate discards real low-coverage
+  terminators and their transcripts can never be linked. On R7A, lowering the
+  3' gate 25 -> 10 nearly doubles the read-confirmed transcripts (756 -> 1,413
+  distinct TSSs); the recovered transcripts overlap RefSeq CDS at 83% (vs 55%
+  for the cov>=25 set) and carry higher TSS enrichment, so they are real,
+  mostly-coding RNAs -- not noise.
+
+* The enriched 5' (TSS) minimum-coverage default is 5. The upstream control
+  library is rRNA-depleted total RNA with no spike-in, so its absolute 5'
+  threshold is not transferable (the repo philosophy is "score, don't cut").
+  On R7A, lowering the 5' gate 25 -> 5 grows the candidate set 2,875 -> 9,482
+  TSSs and lifts RefSeq gene association (within 200 bp upstream-of-or-in a
+  CDS) from 81% to 88%; the TSSs newly recovered by lowering the gate are
+  overwhelmingly gene-associated (e.g. ~89% of the ones added between cov25 and
+  cov10), i.e. the lowered gate recovers real, mostly-genic TSSs rather than
+  noise.
+  Nothing is dropped at this stage either way: call_tss.py scores every
+  candidate (enrichment ratio + abundance grade), so the strict cov>=25 set
+  stays selectable downstream via --threshold / the evidence table.
 
 Per (end, condition, strand) chain the work is:
 
@@ -75,10 +89,17 @@ def build_chains(cfg: dict) -> list[Step]:
     scratch = res / "scratch"
 
     steps: list[Step] = []
+    # 5' (TSS) chains get the 5'-most anchor + confidence window; 3' (TTS)
+    # chains keep the max-depth position (cluster_peaks.py anchor defaults to
+    # off, so their command stays unchanged).
+    anchor = cfg.get("anchor", {})
+    anchor_flags = (f" --min-5p-support {anchor.get('min_5p_support', 3)}"
+                    f" --max-window {anchor.get('max_window', 25)}")
     for end in (5, 3):
         txs = "TSS" if end == 5 else "TTS"
         cluster_width = cfg["cluster_width"][txs]
         conds = ("enriched", "control") if end == 5 else ("enriched",)
+        chain_anchor = anchor_flags if end == 5 else ""
         for cond in conds:
             bam = bam_dir / f"{sample}_{cond}_{ident}.sorted.bam"
             for sign, sym in (("plus", "+"), ("minus", "-")):
@@ -110,7 +131,7 @@ def build_chains(cfg: dict) -> list[Step]:
                         f"total_mapped}}' {s}/counts > {s}/counts.withTR\n"
                         f"python {scripts/'cluster_peaks.py'} "
                         f"{s}/counts.withTR {sym} {cluster_width} {min_cov} "
-                        f"{clustered}"
+                        f"{clustered}{chain_anchor}"
                     ),
                 ))
     return steps
@@ -141,8 +162,10 @@ def main() -> int:
                     help="5' end peak cluster width (default: 15)")
     ap.add_argument("--cluster-width-tts", type=int, default=30,
                     help="3' end peak cluster width (default: 30)")
-    ap.add_argument("--min-cov-enriched-tss", type=int, default=25,
-                    help="min coverage, enriched 5' peaks (default: 25)")
+    ap.add_argument("--min-cov-enriched-tss", type=int, default=5,
+                    help="min coverage, enriched 5' peaks (default: 5; see "
+                         "module docstring for why this is below the "
+                         "upstream 25)")
     ap.add_argument("--min-cov-enriched-tts", type=int, default=10,
                     help="min coverage, enriched 3' peaks (default: 10; see "
                          "module docstring for why this is below the "
@@ -152,6 +175,15 @@ def main() -> int:
     ap.add_argument("--min-cov-control-tts", type=int, default=5,
                     help="min coverage, control 3' peaks (default: 5; no "
                          "control 3' chains are called)")
+    ap.add_argument("--anchor-min-5p-support", type=int, default=3,
+                    metavar="K",
+                    help="5' (TSS) chains: minimum supported 5' starts for "
+                         "the contiguous 5'-most anchor walk (default: 3; "
+                         "0 disables anchoring and keeps the max-depth "
+                         "position). 3' (TTS) chains are never anchored.")
+    ap.add_argument("--anchor-max-window", type=int, default=25, metavar="W",
+                    help="5' (TSS) chains: maximum per-TSS confidence-window "
+                         "width in bp (default: 25)")
     ap.add_argument("--force", action="store_true",
                     help="re-run chains even if up-to-date")
     ap.add_argument("--dry-run", action="store_true",
@@ -180,6 +212,8 @@ def main() -> int:
             "control": {"TSS": args.min_cov_control_tss,
                         "TTS": args.min_cov_control_tts},
         },
+        "anchor": {"min_5p_support": args.anchor_min_5p_support,
+                   "max_window": args.anchor_max_window},
     }
 
     chains = [PeaksStep(**s.__dict__) for s in build_chains(cfg)]

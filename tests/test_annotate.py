@@ -353,6 +353,116 @@ def test_site_window_custom():
     assert tss["start_0"] == 100 - 51 // 2     # centred on the decision point
 
 
+# --- per-TSS measured confidence window -------------------------------------
+
+def test_precision_grade_tiers():
+    assert annotate._precision_grade(1) == "tight"
+    assert annotate._precision_grade(2) == "tight"
+    assert annotate._precision_grade(3) == "moderate"
+    assert annotate._precision_grade(8) == "moderate"
+    assert annotate._precision_grade(9) == "diffuse"
+    assert annotate._precision_grade(25) == "diffuse"
+
+
+def test_site_tss_uses_measured_confidence_window():
+    # a tight (1 bp) measured window -> feature is that window, name carries
+    # the precision grade + width
+    rows = [tx_row(100, 200, spanning="9")]
+    tss_ev = {("chr1", "plus", 100): {
+        "evidence": "enriched", "ratio": "5.3", "abundance_rel": "0.5",
+        "rank": "1", "rpm_enriched": "10",
+        "win_start": "99", "win_end": "100"}}
+    preds = annotate.build_site_predictions(rows, tss_ev, {}, make_args(),
+                                            10_000)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    assert (tss["start_0"], tss["end_0"]) == (99, 100)
+    assert tss["name"] == "tss_100_enriched_ratio5.3_abund0.5_rank1_tight_win1"
+    assert "precision=tight" in tss["note"]
+    assert "confidence_window=99-100" in tss["note"]
+
+
+def test_site_tss_window_moderate_and_diffuse_names():
+    rows = [tx_row(100, 200, spanning="9"),
+            tx_row(300, 400, spanning="9")]
+    tss_ev = {
+        ("chr1", "plus", 100): {"win_start": "97", "win_end": "101",
+                                "evidence": "NA", "ratio": "NA",
+                                "abundance_rel": "NA", "rank": "NA",
+                                "rpm_enriched": "NA"},   # width 4 -> moderate
+        ("chr1", "plus", 300): {"win_start": "290", "win_end": "315",
+                                "evidence": "NA", "ratio": "NA",
+                                "abundance_rel": "NA", "rank": "NA",
+                                "rpm_enriched": "NA"},   # width 25 -> diffuse
+    }
+    preds = annotate.build_site_predictions(rows, tss_ev, {}, make_args(),
+                                            10_000)
+    by_pos = {p["start_0"]: p for p in preds if p["kind"] == "tss_site"}
+    assert by_pos[97]["name"].endswith("_moderate_win4")
+    assert by_pos[290]["name"].endswith("_diffuse_win25")
+
+
+def test_site_tss_window_minus_strand():
+    # minus-strand window [win_start, win_end) ends at the TSS position
+    rows = [tx_row(200, 100, strand="minus", spanning="9")]
+    tss_ev = {("chr1", "minus", 200): {
+        "win_start": "198", "win_end": "200",   # width 2 -> tight
+        "evidence": "NA", "ratio": "NA", "abundance_rel": "NA",
+        "rank": "NA", "rpm_enriched": "NA"}}
+    preds = annotate.build_site_predictions(rows, tss_ev, {}, make_args(),
+                                            10_000)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    assert (tss["start_0"], tss["end_0"]) == (198, 200)
+    assert tss["loc"].strand == -1
+    assert tss["name"].endswith("_tight_win2")
+
+
+def test_site_tss_window_trimmed_to_site_window_ceiling():
+    # measured window wider than --site-window is trimmed from the 5' end,
+    # keeping the TSS position inside; the grade still reflects the measured
+    # width (diffuse), not the trimmed display width
+    rows = [tx_row(100, 200, spanning="9")]
+    tss_ev = {("chr1", "plus", 100): {
+        "win_start": "99", "win_end": "124",   # measured width 25
+        "evidence": "NA", "ratio": "NA", "abundance_rel": "NA",
+        "rank": "NA", "rpm_enriched": "NA"}}
+    preds = annotate.build_site_predictions(rows, tss_ev, {},
+                                            make_args(site_window=5), 10_000)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    assert (tss["start_0"], tss["end_0"]) == (99, 104)   # trimmed to 5 bp
+    assert tss["name"].endswith("_diffuse_win25")        # grade from measured
+
+
+def test_site_tss_window_clamped_to_genome():
+    # a window running off the molecule end is clamped to it; the name still
+    # reports the measured precision (win4 / moderate), not the clamped span
+    rows = [tx_row(9, 200, spanning="9")]
+    tss_ev = {("chr1", "plus", 9): {
+        "win_start": "7", "win_end": "11",     # measured width 4, runs past len
+        "evidence": "NA", "ratio": "NA", "abundance_rel": "NA",
+        "rank": "NA", "rpm_enriched": "NA"}}
+    preds = annotate.build_site_predictions(rows, tss_ev, {}, make_args(),
+                                            10)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    assert (tss["start_0"], tss["end_0"]) == (7, 10)   # clamped to genome_len
+    assert tss["name"].endswith("_moderate_win4")
+
+
+def test_site_tss_window_na_when_evidence_lacks_window():
+    # evidence row present but without win_start/win_end -> legacy centred box,
+    # no precision token in the name
+    rows = [tx_row(100, 200, spanning="9")]
+    tss_ev = {("chr1", "plus", 100): {"evidence": "enriched", "ratio": "2",
+                                      "abundance_rel": "0.1", "rank": "3",
+                                      "rpm_enriched": "5"}}
+    preds = annotate.build_site_predictions(rows, tss_ev, {}, make_args(),
+                                            10_000)
+    tss = [p for p in preds if p["kind"] == "tss_site"][0]
+    assert tss["name"] == "tss_100_enriched_ratio2_abund0.1_rank3"
+    assert "_win" not in tss["name"] and "precision=" not in tss["note"]
+    # centred fallback box (site_window 25): start = 100 - 12
+    assert tss["start_0"] == 88
+
+
 def test_classify_sites_get_site_key():
     rows = [tx_row(100, 200, spanning="5")]
     preds = annotate.build_predictions(rows, {}, {}, make_args(), 10_000)

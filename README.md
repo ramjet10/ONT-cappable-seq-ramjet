@@ -145,13 +145,14 @@ pixi run python scripts/detect_primers.py --fastq input/fastq_data/R7A_enrich_no
 ```
 
 `peaks.py` (stage 2) — peak-calling parameters (defaults = upstream paper,
-except the enriched 3′ gate, see note below):
+except the two enriched gates and the 5′ anchor, see notes below):
 
 | flag | default |
 |---|---|
 | `--cluster-width-tss` / `--cluster-width-tts` | 15 / 30 |
-| `--min-cov-enriched-tss` / `--min-cov-enriched-tts` | 25 / **10** |
+| `--min-cov-enriched-tss` / `--min-cov-enriched-tts` | **5** / **10** |
 | `--min-cov-control-tss` / `--min-cov-control-tts` | 2 / 5 |
+| `--anchor-min-5p-support` / `--anchor-max-window` | 3 / 25 |
 
 > **Why the 3′ gate is 10, not the upstream 25.** 3′-end coverage is intrinsically
 > sparser than 5′ (ONT reads truncate before reaching a true terminator), so the
@@ -163,6 +164,36 @@ except the enriched 3′ gate, see note below):
 > RNAs — not noise. Nothing is discarded: `call_tts.py` still labels every 3′ end
 > `passed`/`dropped` by its coverage-drop signature, so the strict set stays
 > selectable downstream.
+
+> **Why the 5′ gate is 5, not the upstream 25.** The upstream control library is
+> rRNA-depleted total RNA with no spike-in, so its absolute 5′ threshold is not
+> transferable (this repo's philosophy is *score, don't cut*). On R7A, lowering
+> the enriched 5′ gate 25 → 5 grows the candidate set 2,875 → 9,482 TSSs and
+> lifts RefSeq gene association (within 200 bp upstream-of-or-in a CDS) from 81%
+> to 88%; the TSSs newly recovered by lowering the gate are overwhelmingly
+> gene-associated, i.e. the lowered gate recovers real, mostly-genic TSSs rather
+> than noise. Nothing is dropped either way: `call_tss.py` scores every candidate
+> (enrichment ratio + abundance grade), so the strict cov ≥ 25 set stays
+> selectable downstream via `--threshold` / the evidence table.
+
+> **5′-most anchor + per-TSS confidence window (5′ chains only).** 5′ coverage is
+> asymmetric: downstream pile-ups are often degradation/processing products, so
+> the max-depth base is not necessarily the true transcription start. For the four
+> 5′ (TSS) chains, `scripts/cluster_peaks.py` moves each kept cluster's reported
+> position off the max-depth base onto the **most-5′ supported start**: from the
+> max-depth base (ties → most-5′) it walks 5′ while the per-base 5′-start depth is
+> ≥ `--anchor-min-5p-support` (a *contiguous* walk, so it never jumps a gap to an
+> isolated upstream noise blip), and records a **confidence window** — the
+> downstream run of 5′ starts covering ≥ 90% of the cluster's total starts,
+> stopping at a zero-depth break and capped at `--anchor-max-window` (default
+> 25 bp; tight TSSs come out 1–2 bp). The coverage gate is untouched — only the
+> reported position and the window move. The anchor replaces `decision_v` in the
+> same bed_end frame, so every downstream consumer is unchanged, and the window
+> is carried through `call_tss.py` (`win_start`/`win_end` in the evidence table)
+> into `annotate.py`, where each TSS site feature spans its measured window and
+> is named with a precision grade (see *Genome annotation*). 3′ (TTS) chains are
+> never anchored (their 3′-end position keeps the max-depth convention), and
+> `--anchor-min-5p-support 0` disables anchoring entirely.
 
 TSS/TTS tuning lives in the CLI flags of `call_tss.py` / `call_tts.py`
 (see *Re-tuning* below), so annotation can be iterated freely without
@@ -255,6 +286,7 @@ annotation instead of being hidden behind a threshold:
 | `ratio` | `RPM_enriched / RPM_control` (`NA` when no control peak) |
 | `log2_ratio_pc` | `log2((rpm_e + pc) / (rpm_c + pc))`, pc = `--pseudocount` (default 1) — finite even for enriched-only peaks |
 | `evidence` | `enriched_only` (no control peak) / `enriched` (ratio > 1) / `not_enriched` (ratio ≤ 1) |
+| `win_start`, `win_end` | 0-based half-open span of the TSS's 5′-most-anchor confidence window (from `scripts/cluster_peaks.py`; `NA` when anchoring was off) — the region the 5′ starts actually concentrate in, carried through so annotation can render each TSS at its measured precision |
 
 Best-control-peak selection: closest position wins; ties broken by higher
 control RPM, then lower position. The table is purely additive — the
@@ -399,24 +431,31 @@ the `/note` fields (abundance grades); the official RefSeq GFF
 
 **TSS / TTS site annotations.** Alongside the transcript spans, every unique
 TSS and every unique TTS gets its own standalone site feature (default key
-`misc_feature`, `--site-key`), drawn as a short window centred on the
-decision point (`--site-window`, default 25 bp). Each site feature is
-**named with its evidence statistics** so the most likely sites and their
-relative expression are readable straight from the browser without opening
-the `/note`:
+`misc_feature`, `--site-key`). A **TSS site spans its measured 5′ confidence
+window** (the `win_start`/`win_end` span from clustering — tight 1–2 bp for a
+sharply localized start, up to the `--site-window` cap, default 25 bp), so the
+feature's width *is* the start's precision; a TTS site is a short window
+centred on the decision point. Each site feature is **named with its evidence
+statistics** so the most likely sites, their relative expression and their
+start precision are readable straight from the browser without opening the
+`/note`:
 
 ```
-TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<abundance>_rank<rank>
+TSS: tss_<pos>_<evidence>_ratio<ratio>_abund<abundance>_rank<rank>[_<precision>_win<w>]
 TTS: tts_<pos>_<status>_drop<drop>_abund<abundance>_rank<rank>
 ```
 
 Likelihood = the TSS evidence label / enrichment ratio, or the TTS
 `passed`/`dropped` status and coverage drop; relative expression = the
-abundance grade plus the global rank (rank 1 = most abundant). Evidence
-tables are the primary source, with the transcripts table as fallback;
-missing values render as `NA`. The sites sit *alongside* the
-transcript/terminator features (which are kept), so a browser can filter by
-feature type to compare all sites, all transcripts, or all terminators.
+abundance grade plus the global rank (rank 1 = most abundant); **precision** =
+`tight` (1–2 bp) / `moderate` (3–8 bp) / `diffuse` (9+ bp) confidence-window
+width, appended to the TSS name only when a window was measured. The precision
+grade and window make neighboring or distant TSSs directly comparable on both
+expression *and* start confidence. Evidence tables are the primary source,
+with the transcripts table as fallback; missing values render as `NA`. The
+sites sit *alongside* the transcript/terminator features (which are kept), so
+a browser can filter by feature type to compare all sites, all transcripts, or
+all terminators.
 
 **Coding vs non-coding.** A transcript that overlaps a protein-coding
 sequence (CDS) on the **same strand** contains coding sequence and is
@@ -452,13 +491,16 @@ clamped to the molecule.
 | `<sample>.tbl` | table2asn feature table (best effort; compound `join()` CDS are skipped with a warning — they are preserved in the `.gb`) |
 | `<sample>_submission_notes.txt` | what was added, evidence summary, NCBI submission checklist |
 
-On the R7A validation data: 12,678 reference features + **6,831 new
-features** = 19,509 (756 observed transcripts from 1,575 linked rows, 2,119
-predicted `tss_only` transcripts, 317 alternative terminators after
-de-duplication, 6 unlinked terminators, plus 2,875 TSS and 758 TTS site
-annotations). The 2,875 transcripts split into **2,290 `mRNA`** (coding
-overlap) and **585 `ncRNA`**. The annotated record round-trips through
-BioPython with all coordinates and qualifiers intact.
+On the R7A validation data: 12,678 reference features + **21,978 new
+features** = 34,656 (2,297 observed transcripts from 4,589 linked TSS–TTS
+rows, 7,164 predicted `tss_only` transcripts, 1,042 alternative terminators
+after de-duplication, 5 unlinked terminators, plus 9,461 TSS and 2,009 TTS
+site annotations). The 9,461 transcripts split into **6,737 `mRNA`** (coding
+overlap) and **2,724 `ncRNA`**. The 5′-most anchor gives every TSS a measured
+confidence window: 81% come out **tight** (1–2 bp), 18% moderate, <1% diffuse
+(at the 25 bp cap), and 91% of the 9,482 candidate TSSs show enrichment (ratio
+> 1, or no control peak to compare against). The annotated record round-trips
+through BioPython with all coordinates and qualifiers intact.
 
 ## CLI
 
@@ -475,8 +517,9 @@ python readprepmap.py run --sample S --fasta F --enriched E --control C
 
 python peaks.py --sample S [--id I]
   [--cluster-width-tss 15] [--cluster-width-tts 30]
-  [--min-cov-enriched-tss 25] [--min-cov-enriched-tts 10]
+  [--min-cov-enriched-tss 5] [--min-cov-enriched-tts 10]
   [--min-cov-control-tss 2] [--min-cov-control-tts 5]
+  [--anchor-min-5p-support 3] [--anchor-max-window 25]
   --only CHAIN[,CHAIN...] / --force / --dry-run / --list
   --jobs N / --retries N / --keep-scratch
 
